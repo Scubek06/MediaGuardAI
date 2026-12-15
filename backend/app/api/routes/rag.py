@@ -1,0 +1,240 @@
+"""Module 5 routes: Knowledge Base indexing, hybrid retrieval, and grounded RAG chat."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.insight_rag import InsightRecommendationAgent
+from app.api.dependencies import get_app_settings, get_llm_gateway
+from app.core.config import Settings
+from app.core.gateway.router import LLMGateway
+from app.core.security import get_current_user, record_audit_log, verify_project_access
+from app.db.session import get_db_session
+from app.models.entities import AIAgentLog, AITask, KBChunk, Recommendation, User
+from app.rag.indexer import KnowledgeBaseIndexer
+from app.rag.retriever import HybridRetriever
+from app.schemas.audience_rag_reports import KBIndexRequest, RagChatRequest, RagChatResponse
+
+router = APIRouter(tags=["Module 5: Knowledge Base & RAG"])
+
+
+@router.post(
+    "/kb/index",
+    status_code=status.HTTP_201_CREATED,
+    summary="Chunk and embed text into project pgvector KB using pinned BGE-M3",
+)
+async def index_kb_source(
+    payload: KBIndexRequest,
+    current_user: User = Depends(get_current_user),
+    gateway: LLMGateway = Depends(get_llm_gateway),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    await verify_project_access(payload.project_id, current_user, session)
+    chunks = await KnowledgeBaseIndexer(gateway).index_source(
+        session,
+        project_id=payload.project_id,
+        source_type=payload.source_type,
+        source_id=payload.source_id,
+        content_id=payload.content_id,
+        document_type=payload.document_type,
+        text=payload.text,
+        confidential=payload.confidential,
+    )
+    await session.commit()
+    return {
+        "indexed_chunks": len(chunks),
+        "embedding_model": chunks[0].embedding_model if chunks else None,
+        "embedding_host": chunks[0].embedding_host if chunks else None,
+    }
+
+
+@router.get(
+    "/kb/chunks",
+    summary="Inspect indexed knowledge base chunks and embedding metadata (FR-M5-02)",
+)
+async def list_kb_chunks(
+    project_id: str = Query(...),
+    source_type: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, Any]]:
+    await verify_project_access(project_id, current_user, session)
+    stmt = select(KBChunk).where(KBChunk.project_id == project_id)
+    if source_type:
+        stmt = stmt.where(KBChunk.source_type == source_type)
+    rows = (
+        (await session.execute(stmt.order_by(KBChunk.created_at.desc()).limit(100))).scalars().all()
+    )
+    return [
+        {
+            "id": r.id,
+            "source_type": r.source_type,
+            "source_id": r.source_id,
+            "content_id": r.content_id,
+            "document_type": r.document_type,
+            "chunk_index": r.chunk_index,
+            "text": r.text,
+            "embedding_model": r.embedding_model,
+            "embedding_host": r.embedding_host,
+            "embedded_at": r.embedded_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get(
+    "/recommendations",
+    summary="List evidence-grounded recommendations for a project",
+)
+async def list_recommendations(
+    project_id: str = Query(...),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> list[dict[str, Any]]:
+    await verify_project_access(project_id, current_user, session)
+    rows = (
+        (
+            await session.execute(
+                select(Recommendation)
+                .where(Recommendation.project_id == project_id)
+                .order_by(Recommendation.created_at.desc())
+                .limit(50)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "recommendation_id": r.id,
+            "text": r.text,
+            "supporting_evidence_ids": r.supporting_evidence_ids,
+            "retrieval_scores": r.retrieval_scores,
+            "insufficient_evidence": r.insufficient_evidence,
+            "provider": r.provider,
+            "model": r.model,
+            "degraded": r.degraded,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.post(
+    "/ai/chat",
+    response_model=RagChatResponse,
+    summary="Answer user question via hybrid RAG with verified DB source citations (FR-M6-09)",
+)
+async def ai_rag_chat(
+    payload: RagChatRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_app_settings),
+    gateway: LLMGateway = Depends(get_llm_gateway),
+    session: AsyncSession = Depends(get_db_session),
+) -> RagChatResponse:
+    await verify_project_access(payload.project_id, current_user, session)
+
+    task = AITask(
+        project_id=payload.project_id,
+        task_type="rag_chat",
+        status="running",
+        progress=20,
+        status_message="Retrieving evidence from pgvector KB",
+        input_payload={"query": payload.query},
+        started_at=datetime.now(UTC),
+    )
+    session.add(task)
+    await session.flush()
+
+    retriever = HybridRetriever(gateway)
+    chunks, retrieval_audit = await retriever.retrieve(
+        session,
+        project_id=payload.project_id,
+        query=payload.query,
+        top_k=payload.top_k,
+        source_type=payload.source_type,
+        content_id=payload.content_id,
+        document_type=payload.document_type,
+        confidential=payload.confidential,
+    )
+
+    agent = InsightRecommendationAgent(gateway=gateway, settings=settings)
+    state = await agent.run(
+        task_id=task.id,
+        project_id=payload.project_id,
+        query=payload.query,
+        chunks=chunks,
+        confidential=payload.confidential,
+    )
+
+    recs = list(state.get("recommendations", []))
+    for r in recs:
+        session.add(
+            Recommendation(
+                project_id=payload.project_id,
+                text=str(r["text"]),
+                supporting_evidence_ids=list(r.get("supporting_evidence_ids", [])),
+                retrieval_scores=list(r.get("retrieval_scores", [])),
+                insufficient_evidence=bool(r.get("insufficient_evidence", False)),
+                provider=str(state.get("provider", "local")),
+                model=str(state.get("model", "rag")),
+                host=str(state.get("host", "localhost")),
+                degraded=bool(state.get("degraded", False)),
+            )
+        )
+
+    task.status = "completed"
+    task.progress = 100
+    task.status_message = "RAG answer generated"
+    task.completed_at = datetime.now(UTC)
+    task.result_payload = {"insufficient_evidence": state.get("insufficient_evidence", False)}
+
+    session.add(
+        AIAgentLog(
+            task_id=task.id,
+            agent_name="InsightRecommendationAgent",
+            action="ai_chat",
+            status="completed",
+            provider=str(state.get("provider", "local")),
+            model=str(state.get("model", "rag")),
+            host=str(state.get("host", "localhost")),
+            degraded=bool(state.get("degraded", False)),
+            input_ref=payload.project_id,
+            output_ref=task.id,
+            fallback_events=list(state.get("fallback_events", [])),
+        )
+    )
+    await record_audit_log(
+        session,
+        action="ai.chat",
+        resource_type="project",
+        resource_id=payload.project_id,
+        user_id=current_user.id,
+        project_id=payload.project_id,
+        details={"cited_count": len(state.get("cited_sources", []))},
+        request=request,
+    )
+    await session.commit()
+
+    return RagChatResponse(
+        project_id=payload.project_id,
+        query=payload.query,
+        answer=str(state.get("answer", "")),
+        insufficient_evidence=bool(state.get("insufficient_evidence", False)),
+        cited_sources=list(state.get("cited_sources", [])),
+        recommendations=recs,
+        retrieval_audit=retrieval_audit,
+        generation_audit={
+            "provider": state.get("provider", "local"),
+            "model": state.get("model", "rag"),
+            "host": state.get("host", "localhost"),
+            "degraded": state.get("degraded", False),
+            "fallback_events": state.get("fallback_events", []),
+        },
+    )

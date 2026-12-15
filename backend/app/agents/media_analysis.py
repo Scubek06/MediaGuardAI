@@ -1,0 +1,453 @@
+"""Media Analysis Agent (Modules 1 & 2) using LangGraph + LLMGateway."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any, TypedDict
+
+from ai_engine.document_processing.audio import AudioExtractor
+from ai_engine.document_processing.media_meta import TechnicalMetadataExtractor
+from ai_engine.document_processing.video_ocr import SimilarityService, VideoFrameProcessor
+from ai_engine.prompts.templates import MEDIA_PROFILE_SYSTEM_PROMPT, wrap_untrusted_content
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
+
+from app.agents.checkpointer import get_graph_checkpointer
+from app.core.config import Settings
+from app.core.gateway.router import LLMGateway
+from app.schemas.contracts import (
+    AssetSourceModule,
+    AssetType,
+    AuditFields,
+    DetectedMediaAsset,
+    FallbackEvent,
+    MediaAssetInventory,
+    SimilarityMatch,
+    TechnicalMetadata,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class _DetectedElementLLM(BaseModel):
+    asset_type: AssetType = "footage"
+    timestamp_range: str | None = None
+    description: str
+    source_module: AssetSourceModule = "scene"
+    confidence: float = Field(default=0.75, ge=0.0, le=1.0)
+
+
+class _MediaProfileLLMOutput(BaseModel):
+    summary: str
+    detected_elements: list[_DetectedElementLLM] = Field(default_factory=list)
+
+
+class MediaWorkflowState(TypedDict, total=False):
+    asset_id: str
+    project_id: str
+    file_path: str
+    file_type: str
+    title: str
+    confidential: bool
+    frames_dir: str
+    audio_dir: str
+    reference_assets: list[dict[str, Any]]
+    technical_metadata: dict[str, Any]
+    transcript_segments: list[dict[str, Any]]
+    transcript_provider: str
+    transcript_model: str
+    transcript_host: str
+    transcript_degraded: bool
+    scenes: list[dict[str, Any]]
+    similarity_matches: list[dict[str, Any]]
+    content_profile: dict[str, Any]
+    inventory: dict[str, Any]
+    provider: str
+    model: str
+    host: str
+    degraded: bool
+    confidence_note: str | None
+    fallback_events: list[dict[str, Any]]
+
+
+class MediaAnalysisAgent:
+    """Orchestrates Module 1 profiling and Module 2 media processing via LangGraph."""
+
+    def __init__(self, gateway: LLMGateway, settings: Settings) -> None:
+        self.gateway = gateway
+        self.settings = settings
+        self.meta_extractor = TechnicalMetadataExtractor()
+        self.audio_extractor = AudioExtractor()
+        self.frame_processor = VideoFrameProcessor()
+        self.similarity = SimilarityService()
+
+    async def run(
+        self,
+        *,
+        task_id: str,
+        asset_id: str,
+        project_id: str,
+        file_path: Path,
+        file_type: str,
+        title: str,
+        confidential: bool,
+        reference_assets: list[dict[str, Any]] | None = None,
+    ) -> MediaWorkflowState:
+        """Execute checkpointed LangGraph pipeline for Modules 1 & 2."""
+        frames_dir = self.settings.storage_root / "projects" / project_id / "frames" / asset_id
+        audio_dir = self.settings.storage_root / "projects" / project_id / "audio" / asset_id
+
+        graph_builder = StateGraph(MediaWorkflowState)
+        graph_builder.add_node("extract_metadata", self._node_extract_metadata)
+        graph_builder.add_node("extract_audio_stt", self._node_audio_and_stt)
+        graph_builder.add_node("process_frames_ocr", self._node_frames_and_ocr)
+        graph_builder.add_node("compare_similarity", self._node_similarity)
+        graph_builder.add_node("synthesize_inventory", self._node_synthesize_inventory)
+
+        graph_builder.add_edge(START, "extract_metadata")
+        graph_builder.add_edge("extract_metadata", "extract_audio_stt")
+        graph_builder.add_edge("extract_audio_stt", "process_frames_ocr")
+        graph_builder.add_edge("process_frames_ocr", "compare_similarity")
+        graph_builder.add_edge("compare_similarity", "synthesize_inventory")
+        graph_builder.add_edge("synthesize_inventory", END)
+
+        initial_state: MediaWorkflowState = {
+            "asset_id": asset_id,
+            "project_id": project_id,
+            "file_path": str(file_path),
+            "file_type": file_type,
+            "title": title,
+            "confidential": confidential,
+            "frames_dir": str(frames_dir),
+            "audio_dir": str(audio_dir),
+            "reference_assets": reference_assets or [],
+            "fallback_events": [],
+        }
+
+        async with get_graph_checkpointer(self.settings) as checkpointer:
+            compiled = graph_builder.compile(checkpointer=checkpointer)
+            raw_result = await compiled.ainvoke(
+                initial_state,
+                config={"configurable": {"thread_id": f"media-{task_id}"}},
+            )
+            return dict(raw_result)  # type: ignore[return-value]
+
+    async def _node_extract_metadata(self, state: MediaWorkflowState) -> dict[str, Any]:
+        file_path = Path(state["file_path"])
+        tech: TechnicalMetadata = (
+            self.meta_extractor.extract(file_path, state["file_type"])
+            if file_path.exists()
+            else TechnicalMetadata()
+        )
+        return {"technical_metadata": tech.model_dump(mode="json")}
+
+    async def _node_audio_and_stt(self, state: MediaWorkflowState) -> dict[str, Any]:
+        file_type = state["file_type"]
+        if file_type not in ("video", "audio"):
+            return {
+                "transcript_segments": [],
+                "transcript_provider": "none",
+                "transcript_model": "none",
+                "transcript_host": "localhost",
+                "transcript_degraded": False,
+            }
+
+        file_path = Path(state["file_path"])
+        audio_dir = Path(state["audio_dir"])
+        chunks = self.audio_extractor.extract_and_chunk(file_path, audio_dir)
+        if not chunks:
+            return {
+                "transcript_segments": [],
+                "transcript_provider": "local",
+                "transcript_model": "no-audio-track",
+                "transcript_host": "localhost",
+                "transcript_degraded": True,
+            }
+
+        all_segments: list[dict[str, Any]] = []
+        used_provider = "local"
+        used_model = "none"
+        used_host = "localhost"
+        used_degraded = False
+        fallbacks = list(state.get("fallback_events", []))
+
+        for idx, chunk in enumerate(chunks):
+            try:
+                res = await self.gateway.transcribe(
+                    audio_path=chunk,
+                    confidential=state.get("confidential", False),
+                )
+                used_provider = res.provider
+                used_model = res.model
+                used_host = res.host
+                used_degraded = res.degraded
+                fallbacks.extend(fb.model_dump(mode="json") for fb in res.fallback_events)
+                for seg in res.data.get("segments", []):
+                    all_segments.append(
+                        {
+                            "start": float(seg.get("start", 0.0)) + idx * 300.0,
+                            "end": float(seg.get("end", 0.0)) + idx * 300.0,
+                            "text": str(seg.get("text", "")),
+                            "language": res.data.get("language", "en"),
+                            "provider": res.provider,
+                            "model": res.model,
+                            "host": res.host,
+                            "degraded": res.degraded,
+                        }
+                    )
+            except Exception as exc:
+                logger.info("STT unavailable for chunk %s (%s); continuing degraded.", chunk, exc)
+                used_provider = "local"
+                used_model = "stt-unavailable"
+                used_host = "localhost"
+                used_degraded = True
+
+        return {
+            "transcript_segments": all_segments,
+            "transcript_provider": used_provider,
+            "transcript_model": used_model,
+            "transcript_host": used_host,
+            "transcript_degraded": used_degraded,
+            "fallback_events": fallbacks,
+        }
+
+    async def _node_frames_and_ocr(self, state: MediaWorkflowState) -> dict[str, Any]:
+        file_path = Path(state["file_path"])
+        frames_dir = Path(state["frames_dir"])
+        file_type = state["file_type"]
+        scenes_out: list[dict[str, Any]] = []
+
+        if file_type == "video" and file_path.exists():
+            sampled = self.frame_processor.process_video(file_path, frames_dir)
+            for sc in sampled:
+                ocr = self.frame_processor.ocr_image(sc.frame_path) if sc.frame_path else ""
+                scenes_out.append(
+                    {
+                        "scene_index": sc.scene_index,
+                        "start_seconds": sc.start_seconds,
+                        "end_seconds": sc.end_seconds,
+                        "frame_path": str(sc.frame_path) if sc.frame_path else None,
+                        "ocr_text": ocr,
+                    }
+                )
+        elif file_type == "image" and file_path.exists():
+            ocr = self.frame_processor.ocr_image(file_path)
+            scenes_out.append(
+                {
+                    "scene_index": 0,
+                    "start_seconds": 0.0,
+                    "end_seconds": 0.0,
+                    "frame_path": str(file_path),
+                    "ocr_text": ocr,
+                }
+            )
+        return {"scenes": scenes_out}
+
+    async def _node_similarity(self, state: MediaWorkflowState) -> dict[str, Any]:
+        refs = state.get("reference_assets", [])
+        if not refs:
+            return {"similarity_matches": []}
+
+        file_path = Path(state["file_path"])
+        file_type = state["file_type"]
+        matches: list[dict[str, Any]] = []
+
+        # Compare images or sampled video frames against image reference assets
+        image_targets: list[tuple[str | None, Path]] = []
+        if file_type == "image" and file_path.exists():
+            image_targets.append((None, file_path))
+        elif file_type == "video":
+            for sc in state.get("scenes", []):
+                fp = sc.get("frame_path")
+                if fp and Path(str(fp)).exists():
+                    tr = f"{sc['start_seconds']}s-{sc['end_seconds']}s"
+                    image_targets.append((tr, Path(str(fp))))
+
+        for tr_val, img_path in image_targets:
+            phash = self.similarity.compute_image_phash(img_path)
+            if not phash:
+                continue
+            for ref in refs:
+                if ref.get("asset_type") == "image" and ref.get("perceptual_hash"):
+                    score = self.similarity.compare_image_hashes(phash, str(ref["perceptual_hash"]))
+                    if score >= 0.70:
+                        matches.append(
+                            {
+                                "reference_asset_id": ref["id"],
+                                "score": score,
+                                "method": "imagehash_phash",
+                                "timestamp_range": tr_val,
+                                "indicator_only": True,
+                                "disclaimer": SimilarityService.SIMILARITY_DISCLAIMER,
+                            }
+                        )
+
+        # Compare audio fingerprints if audio/video
+        if file_type in ("audio", "video") and file_path.exists():
+            fp = self.similarity.compute_audio_fingerprint(file_path)
+            for ref in refs:
+                if ref.get("asset_type") == "audio" and ref.get("audio_fingerprint"):
+                    score = self.similarity.compare_audio_fingerprints(
+                        fp, str(ref["audio_fingerprint"])
+                    )
+                    if score >= 0.65:
+                        matches.append(
+                            {
+                                "reference_asset_id": ref["id"],
+                                "score": score,
+                                "method": "chromaprint_indicator",
+                                "timestamp_range": "full",
+                                "indicator_only": True,
+                                "disclaimer": SimilarityService.SIMILARITY_DISCLAIMER,
+                            }
+                        )
+
+        return {"similarity_matches": matches}
+
+    async def _node_synthesize_inventory(self, state: MediaWorkflowState) -> dict[str, Any]:
+        transcript_text = "\n".join(
+            f"[{s['start']:.1f}s-{s['end']:.1f}s] {s['text']}"
+            for s in state.get("transcript_segments", [])
+        )
+        ocr_text = "\n".join(
+            f"[Scene {s['scene_index']}] {s['ocr_text']}"
+            for s in state.get("scenes", [])
+            if s.get("ocr_text")
+        )
+        sim_matches = state.get("similarity_matches", [])
+        fallbacks = [FallbackEvent.model_validate(f) for f in state.get("fallback_events", [])]
+
+        image_paths = [
+            Path(s["frame_path"])
+            for s in state.get("scenes", [])[:3]
+            if s.get("frame_path") and Path(str(s["frame_path"])).exists()
+        ]
+
+        provider = "local"
+        model = "deterministic-media-analyzer"
+        host = "localhost"
+        degraded = bool(state.get("transcript_degraded", False))
+        confidence_note = None
+        detected_assets: list[DetectedMediaAsset] = []
+        summary = f"Analyzed {state['file_type']} asset '{state['title']}'."
+
+        prompt_input = wrap_untrusted_content(
+            f"Title: {state['title']}\nFile type: {state['file_type']}\n"
+            f"Technical metadata: {state.get('technical_metadata')}\n"
+            f"Transcript:\n{transcript_text[:4000]}\n"
+            f"On-screen OCR:\n{ocr_text[:2000]}",
+            source_label="media_evidence",
+        )
+        user_prompt = (
+            "Analyze the media evidence below and return JSON with keys: "
+            "'summary' (string) and 'detected_elements' (list of objects with keys "
+            "asset_type [music|footage|logo|person|artwork|text], timestamp_range, "
+            "description, source_module [transcript|frame|scene], confidence [0..1]).\n\n"
+            f"{prompt_input}"
+        )
+
+        try:
+            llm_res = await self.gateway.generate_json(
+                system_prompt=MEDIA_PROFILE_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                schema_model=_MediaProfileLLMOutput,
+                confidential=state.get("confidential", False),
+                image_paths=image_paths,
+            )
+            parsed: _MediaProfileLLMOutput = llm_res.data
+            summary = parsed.summary
+            provider = llm_res.provider
+            model = llm_res.model
+            host = llm_res.host
+            degraded = degraded or llm_res.degraded
+            confidence_note = llm_res.confidence_note
+            fallbacks.extend(llm_res.fallback_events)
+            for elem in parsed.detected_elements:
+                detected_assets.append(
+                    DetectedMediaAsset(
+                        asset_id=f"elem-{uuid.uuid4().hex[:8]}",
+                        asset_type=elem.asset_type,
+                        timestamp_range=elem.timestamp_range,
+                        description=elem.description,
+                        source_module=elem.source_module,
+                        confidence=elem.confidence,
+                    )
+                )
+        except Exception:
+            # Offline/degraded deterministic baseline inventory (FR-M2-05)
+            degraded = True
+            confidence_note = "Generated locally without hosted LLM (degraded mode)."
+
+        # Ensure primary media, OCR text, and similarity matches are always represented
+        if not detected_assets:
+            primary_type: AssetType = (
+                "footage"
+                if state["file_type"] == "video"
+                else ("music" if state["file_type"] == "audio" else "artwork")
+            )
+            detected_assets.append(
+                DetectedMediaAsset(
+                    asset_id=f"elem-{uuid.uuid4().hex[:8]}",
+                    asset_type=primary_type,
+                    timestamp_range="0.0s-end",
+                    description=(
+                        f"Primary {state['file_type']} content '{state['title']}' "
+                        "(ownership unverified; requires clearance review)"
+                    ),
+                    source_module="frame" if state["file_type"] != "audio" else "transcript",
+                    confidence=0.8,
+                )
+            )
+        if ocr_text.strip():
+            detected_assets.append(
+                DetectedMediaAsset(
+                    asset_id=f"elem-{uuid.uuid4().hex[:8]}",
+                    asset_type="text",
+                    timestamp_range="sampled_frames",
+                    description=f"On-screen text detected: {ocr_text[:240]}",
+                    source_module="frame",
+                    confidence=0.75,
+                )
+            )
+        if sim_matches and detected_assets:
+            detected_assets[0].similarity_matches = [
+                SimilarityMatch(
+                    reference_asset_id=str(m["reference_asset_id"]),
+                    score=float(m["score"]),
+                    method=str(m["method"]),
+                    indicator_only=True,
+                )
+                for m in sim_matches
+            ]
+
+        audit = AuditFields(
+            provider=provider,
+            model=model,
+            host=host,
+            degraded=degraded,
+            confidence_note=confidence_note,
+            fallback_events=fallbacks,
+        )
+        inventory = MediaAssetInventory(
+            content_id=state["asset_id"],
+            assets=detected_assets,
+            audit=audit,
+        )
+        profile = {
+            "summary": summary,
+            "scene_count": len(state.get("scenes", [])),
+            "transcript_segments_count": len(state.get("transcript_segments", [])),
+            "detected_elements": [a.model_dump(mode="json") for a in detected_assets],
+        }
+        return {
+            "content_profile": profile,
+            "inventory": inventory.model_dump(mode="json"),
+            "provider": provider,
+            "model": model,
+            "host": host,
+            "degraded": degraded,
+            "confidence_note": confidence_note,
+            "fallback_events": [f.model_dump(mode="json") for f in fallbacks],
+        }

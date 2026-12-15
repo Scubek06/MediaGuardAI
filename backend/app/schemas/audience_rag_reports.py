@@ -1,0 +1,109 @@
+"""Schemas for Module 4 (Audience), Module 5 (RAG), and Module 6 (Reports)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class AudienceAnalyzeJsonRequest(BaseModel):
+    """JSON request for analyzing YouTube video or inline comment list."""
+
+    project_id: str
+    title: str | None = None
+    source: Literal["youtube", "csv", "json", "inline"] = "youtube"
+    youtube_url_or_id: str | None = None
+    asset_id: str | None = None
+    period: str = "recent"
+    max_results: int = Field(default=100, ge=1, le=500)
+    comments: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AudienceInsightResponse(BaseModel):
+    """Full AudienceInsight response for analyze and detail endpoints."""
+
+    content_id: str
+    insight_id: str
+    project_id: str
+    platform: str
+    external_content_id: str
+    title: str | None = None
+    source: str
+    period: str
+    dataset_size: int
+    sentiment_distribution: dict[str, float] = Field(default_factory=dict)
+    topics: list[str] = Field(default_factory=list)
+    aspects: list[dict[str, Any]] = Field(default_factory=list)
+    trend: list[dict[str, Any]] = Field(default_factory=list)
+    complaints: list[str] = Field(default_factory=list)
+    suggestions: list[str] = Field(default_factory=list)
+    sample_comment_ids: list[str] = Field(default_factory=list)
+    language_mix: dict[str, float] = Field(default_factory=dict)
+    summary: str | None = None
+    limitations: str | None = None
+    comments_preview: list[dict[str, Any]] = Field(default_factory=list)
+    audit: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class RagChatRequest(BaseModel):
+    """RAG Q&A request payload for POST /api/ai/chat (FR-M5-04..06, FR-M6-09)."""
+
+    project_id: str
+    query: str = Field(min_length=2, max_length=2000)
+    top_k: int = Field(default=5, ge=1, le=20)
+    source_type: str | None = None
+    content_id: str | None = None
+    document_type: str | None = None
+    confidential: bool = False
+
+
+class RagChatResponse(BaseModel):
+    """Evidence-grounded RAG response with verified source citations."""
+
+    project_id: str
+    query: str
+    answer: str
+    insufficient_evidence: bool
+    cited_sources: list[dict[str, Any]] = Field(default_factory=list)
+    recommendations: list[dict[str, Any]] = Field(default_factory=list)
+    retrieval_audit: dict[str, Any] = Field(default_factory=dict)
+    generation_audit: dict[str, Any] = Field(default_factory=dict)
+
+
+class KBIndexRequest(BaseModel):
+    """Manual KB indexing request for project documents or notes (FR-M5-01)."""
+
+    project_id: str
+    source_type: str = "project_doc"
+    source_id: str
+    text: str = Field(min_length=1)
+    content_id: str | None = None
+    document_type: str | None = None
+    confidential: bool = False
+
+
+class ReportGenerateRequest(BaseModel):
+    """Report export request for POST /api/reports/generate (FR-M6-05..12)."""
+
+    project_id: str
+    report_type: Literal["rights", "audience", "combined"] = "combined"
+    format: Literal["pdf", "docx"] = "pdf"
+    title: str | None = None
+
+
+class ReportResponse(BaseModel):
+    """Stored report metadata."""
+
+    id: str
+    project_id: str
+    report_type: str
+    format: str
+    title: str
+    file_path: str
+    download_url: str
+    summary_json: dict[str, Any] = Field(default_factory=dict)
+    audit: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
