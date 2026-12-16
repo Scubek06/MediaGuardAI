@@ -160,8 +160,6 @@ async def test_manual_reprocess_returns_completed_result_when_indexing_fails(
         return None
 
     async def run_pipeline(**kwargs: Any) -> tuple[str, str]:
-        kwargs["task"].status = "completed"
-        kwargs["task"].progress = 100
         kwargs["asset"].status = "processed"
         return "task-1", "index text"
 
