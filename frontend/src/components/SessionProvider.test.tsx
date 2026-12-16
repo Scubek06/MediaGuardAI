@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -5,6 +6,7 @@ import {
   clearStoredSession,
   getMe,
   hasStoredSession,
+  logoutUser,
   restoreStoredSession,
 } from '../lib/api'
 import { SessionProvider } from './SessionProvider'
@@ -22,16 +24,18 @@ vi.mock('../lib/api', () => ({
   clearStoredSession: vi.fn(),
   getMe: vi.fn(),
   hasStoredSession: vi.fn(),
+  logoutUser: vi.fn(),
   restoreStoredSession: vi.fn(),
 }))
 
 function SessionStateProbe() {
-  const { state, sessionError, retrySession } = useSession()
+  const { state, sessionError, retrySession, logout } = useSession()
   return (
     <div>
       <p>{state}</p>
       {sessionError && <p role="alert">{sessionError}</p>}
       <button type="button" onClick={retrySession}>Retry</button>
+      <button type="button" onClick={logout}>Sign out</button>
     </div>
   )
 }
@@ -44,6 +48,18 @@ describe('SessionProvider restoration', () => {
   })
 
   afterEach(() => cleanup())
+
+  it('stays anonymous on refresh when registration left no stored session', async () => {
+    vi.mocked(hasStoredSession).mockReturnValue(false)
+    render(
+      <SessionProvider>
+        <SessionStateProbe />
+      </SessionProvider>,
+    )
+    expect(await screen.findByText('anonymous')).toBeInTheDocument()
+    expect(restoreStoredSession).not.toHaveBeenCalled()
+    expect(getMe).not.toHaveBeenCalled()
+  })
 
   it('preserves stored credentials on transient verification errors and allows retry', async () => {
     vi.mocked(getMe)
@@ -69,5 +85,14 @@ describe('SessionProvider restoration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(screen.getByText('authenticated')).toBeInTheDocument())
     expect(clearStoredSession).not.toHaveBeenCalled()
+  })
+
+  it('revokes the server session and clears authentication even when revocation fails', async () => {
+    vi.mocked(logoutUser).mockRejectedValueOnce(new Error('network error'))
+    render(<SessionProvider><SessionStateProbe /></SessionProvider>)
+    await screen.findByText('authenticated')
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }))
+    expect(await screen.findByText('anonymous')).toBeInTheDocument()
+    expect(logoutUser).toHaveBeenCalledOnce()
   })
 })

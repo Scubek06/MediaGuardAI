@@ -18,6 +18,7 @@ def test_settings(tmp_path: Path) -> Settings:
     db_file = tmp_path / "mediaguard_test.db"
     return Settings(
         app_env="test",
+        jwt_secret_key="test-only-secret-not-for-production-0123456789abcdef",
         debug=True,
         log_format="text",
         storage_root=tmp_path / "storage",

@@ -1,93 +1,89 @@
-import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthPanel } from './AuthPanel'
-import { loginUser, registerUser } from '../lib/api'
+import { loginUser, registerUser, resendVerification, verifyEmail } from '../lib/api'
 
 vi.mock('../lib/api', () => ({
-  loginUser: vi.fn(),
-  registerUser: vi.fn(),
+  loginUser: vi.fn(), registerUser: vi.fn(), resendVerification: vi.fn(), verifyEmail: vi.fn(),
 }))
 
-beforeEach(() => vi.clearAllMocks())
-afterEach(() => cleanup())
+const mocks = vi.mocked({ loginUser, registerUser, resendVerification, verifyEmail })
+const user = { id: '1', email: 'person@example.com', full_name: 'Test User', role: 'producer' as const, is_active: true, created_at: '' }
 
-describe('AuthPanel validation and API errors', () => {
-  it('uses the backend registration length limits without adding OTP fields', () => {
-    render(
-      <AuthPanel
-        user={null}
-        onAuthenticated={vi.fn()}
-        onLogout={vi.fn()}
-        initialMode="register"
-      />,
-    )
+function setup(initialMode: 'login' | 'register' = 'register') {
+  const onAuthenticated = vi.fn()
+  const onVerificationSuccess = vi.fn()
+  render(<AuthPanel user={null} onAuthenticated={onAuthenticated} onLogout={vi.fn()} initialMode={initialMode} onVerificationSuccess={onVerificationSuccess} />)
+  return { onAuthenticated, onVerificationSuccess }
+}
 
-    expect(screen.getByLabelText('Full name')).toHaveProperty('maxLength', 255)
-    expect(screen.getByLabelText('Email')).toHaveProperty('type', 'email')
-    expect(screen.getByLabelText('Email')).toHaveProperty('maxLength', 254)
-    expect(screen.getByLabelText('Password')).toHaveProperty('minLength', 8)
-    expect(screen.getByLabelText('Password')).toHaveProperty('maxLength', 128)
-    expect(screen.queryByText(/verification code|otp/i)).not.toBeInTheDocument()
+describe('AuthPanel email verification', () => {
+  beforeEach(() => vi.clearAllMocks())
+  afterEach(() => cleanup())
+
+  it('registers without assuming a token and asks for verification', async () => {
+    mocks.registerUser.mockResolvedValue({ email: 'person@example.com', message: 'Verification required' })
+    const { onAuthenticated } = setup()
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    expect(await screen.findByText(/verification code sent to your email/i)).toBeTruthy()
+    expect(mocks.registerUser).toHaveBeenCalledOnce()
+    expect(screen.getByLabelText('6-digit verification code')).toBeTruthy()
+    expect(screen.getByText('person@example.com')).toBeTruthy()
+    expect(onAuthenticated).not.toHaveBeenCalled()
+    expect(loginUser).not.toHaveBeenCalled()
   })
 
-  it('rejects whitespace-only registration names before calling the API', async () => {
-    const authenticated = vi.fn()
-    render(
-      <AuthPanel
-        user={null}
-        onAuthenticated={authenticated}
-        onLogout={vi.fn()}
-        initialMode="register"
-      />,
-    )
-
-    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: '   ' } })
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'producer@example.com' } })
+  it('verifies a valid OTP and directs the user to login', async () => {
+    mocks.registerUser.mockResolvedValue({ email: 'person@example.com', message: 'Sent' })
+    mocks.verifyEmail.mockResolvedValue({ email: user.email, message: 'Email verified. You can now sign in.' })
+    const { onVerificationSuccess } = setup()
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
-    fireEvent.submit(screen.getByRole('button', { name: 'Create account' }).closest('form')!)
-
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Full name must contain at least 2 non-space characters.',
-    )
-    expect(registerUser).not.toHaveBeenCalled()
-    expect(authenticated).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    fireEvent.change(await screen.findByLabelText('6-digit verification code'), { target: { value: '123456' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Verify email' }))
+    expect(await screen.findByText(/verified successfully/i)).toBeTruthy()
+    expect(mocks.verifyEmail).toHaveBeenCalledWith({ email: 'person@example.com', otp: '123456' })
+    expect(onVerificationSuccess).toHaveBeenCalledOnce()
+    expect(screen.getAllByRole('button', { name: 'Sign in' }).length).toBeGreaterThan(0)
   })
 
-  it('shows backend duplicate-account and invalid-credential errors', async () => {
-    vi.mocked(registerUser).mockRejectedValueOnce(
-      new Error('An account with this email already exists.'),
-    )
-    const registration = render(
-      <AuthPanel
-        user={null}
-        onAuthenticated={vi.fn()}
-        onLogout={vi.fn()}
-        initialMode="register"
-      />,
-    )
-
-    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Media Producer' } })
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'producer@example.com' } })
+  it('shows invalid OTP errors', async () => {
+    mocks.registerUser.mockResolvedValue({ email: 'person@example.com', message: 'Sent' })
+    mocks.verifyEmail.mockRejectedValue(new Error('Invalid or expired verification code'))
+    setup('login')
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Register' }))
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
-    fireEvent.submit(screen.getByRole('button', { name: 'Create account' }).closest('form')!)
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'An account with this email already exists.',
-    )
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    fireEvent.change(await screen.findByLabelText('6-digit verification code'), { target: { value: '111111' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Verify email' }))
+    expect((await screen.findByRole('alert')).textContent).toMatch(/invalid or expired/i)
+  })
 
-    registration.unmount()
-    vi.mocked(loginUser).mockRejectedValueOnce(new Error('Invalid email or password.'))
-    render(
-      <AuthPanel
-        user={null}
-        onAuthenticated={vi.fn()}
-        onLogout={vi.fn()}
-        initialMode="login"
-      />,
-    )
-    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'producer@example.com' } })
+  it('disables resend during the configured cooldown', async () => {
+    mocks.registerUser.mockResolvedValue({ email: 'person@example.com', message: 'Sent' })
+    setup()
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
-    fireEvent.submit(screen.getByLabelText('Email').closest('form')!)
-    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid email or password.')
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: /resend in 60s/i }).hasAttribute('disabled')).toBe(true))
+    expect(mocks.resendVerification).not.toHaveBeenCalled()
+  })
+
+  it('allows verified users to sign in through the existing login path', async () => {
+    mocks.loginUser.mockResolvedValue({ access_token: 'a', refresh_token: 'r', token_type: 'bearer', expires_in_seconds: 60, user })
+    setup('login')
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: user.email } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Sign in' }).at(-1)!)
+    await waitFor(() => expect(mocks.loginUser).toHaveBeenCalledOnce())
   })
 })

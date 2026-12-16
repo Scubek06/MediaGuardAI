@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react'
-import { loginUser, registerUser, type UserProfile } from '../lib/api'
+import { useEffect, useState, type FormEvent } from 'react'
+import { loginUser, registerUser, resendVerification, verifyEmail, type UserProfile } from '../lib/api'
 
 interface AuthPanelProps {
   user: UserProfile | null
@@ -8,6 +8,7 @@ interface AuthPanelProps {
   onClose?: () => void
   initialMode?: 'login' | 'register'
   onModeChange?: (mode: 'login' | 'register') => void
+  onVerificationSuccess?: () => void
 }
 
 export function AuthPanel({
@@ -17,36 +18,71 @@ export function AuthPanel({
   onClose,
   initialMode = 'login',
   onModeChange,
+  onVerificationSuccess,
 }: AuthPanelProps) {
   const [mode, setMode] = useState<'login' | 'register'>(initialMode)
   const [email, setEmail] = useState('')
+  const [verificationEmail, setVerificationEmail] = useState('')
   const [password, setPassword] = useState('')
   const [fullName, setFullName] = useState('')
+  const [verifying, setVerifying] = useState(false)
+  const [otp, setOtp] = useState('')
+  const [cooldown, setCooldown] = useState(0)
+  const [notice, setNotice] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!cooldown) return
+    const timer = window.setTimeout(() => setCooldown((value) => Math.max(0, value - 1)), 1000)
+    return () => window.clearTimeout(timer)
+  }, [cooldown])
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     setError(null)
+    setNotice(null)
     if (mode === 'register' && fullName.trim().length < 2) {
       setError('Full name must contain at least 2 non-space characters.')
       return
     }
     setLoading(true)
     try {
-      const res =
-        mode === 'login'
-          ? await loginUser({ email: email.trim(), password })
-          : await registerUser({
+      if (verifying) {
+        await verifyEmail({ email: verificationEmail.trim(), otp: otp.trim() })
+        setVerifying(false)
+        setMode('login')
+        setOtp('')
+        setNotice('Email verified successfully. You can now sign in.')
+        if (onVerificationSuccess) onVerificationSuccess()
+        else onModeChange?.('login')
+        return
+      }
+      if (mode === 'register') {
+        const result = await registerUser({
               email: email.trim(),
               password,
               full_name: fullName.trim(),
               role: 'producer',
             })
+        setEmail(result.email)
+        setVerificationEmail(result.email)
+        setVerifying(true)
+        setCooldown(60)
+        setNotice('Verification code sent to your email.')
+        return
+      }
+      const res = await loginUser({ email: email.trim(), password })
       onAuthenticated(res.user)
       onClose?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed')
+      const message = err instanceof Error ? err.message : 'Authentication failed'
+      if (!verifying && mode === 'login' && /verif/i.test(message)) {
+        setVerifying(true)
+        setVerificationEmail(email.trim())
+        setNotice('This account needs email verification. Enter the code sent to your email.')
+      }
+      setError(message)
     } finally {
       setLoading(false)
     }
@@ -85,14 +121,15 @@ export function AuthPanel({
       <div className="panel-header">
         <div>
           <p className="eyebrow">AUTHENTICATION &amp; RBAC</p>
-          <h3>{mode === 'login' ? 'Sign in to MediaGuard AI' : 'Create a platform account'}</h3>
+          <h3>{verifying ? 'Verify your email' : mode === 'login' ? 'Sign in to MediaGuard AI' : 'Create a platform account'}</h3>
         </div>
-        <div className="tab-pills">
+        {!verifying && <div className="tab-pills">
           <button
             type="button"
             className={mode === 'login' ? 'active' : ''}
             onClick={() => {
               setMode('login')
+              setError(null); setNotice(null)
               onModeChange?.('login')
             }}
           >
@@ -103,16 +140,27 @@ export function AuthPanel({
             className={mode === 'register' ? 'active' : ''}
             onClick={() => {
               setMode('register')
+              setError(null); setNotice(null)
               onModeChange?.('register')
             }}
           >
             Register
           </button>
-        </div>
+        </div>}
       </div>
 
+      {notice && <p className="muted-copy" role="status">{notice}</p>}
+      {verifying && <p className="muted-copy">Verifying: <strong>{verificationEmail}</strong></p>}
+      {!verifying && mode === 'register' && verificationEmail && (
+        <div className="button-row">
+          <span className="muted-copy">Verification is still pending for {verificationEmail}.</span>
+          <button className="secondary-button" type="button" onClick={() => { setVerifying(true); setNotice('Enter the code sent to your email.') }}>
+            Continue verification
+          </button>
+        </div>
+      )}
       <form className="form-grid" onSubmit={handleSubmit}>
-        {mode === 'register' && (
+        {!verifying && mode === 'register' && (
           <label className="field">
             <span>Full name</span>
             <input
@@ -127,7 +175,7 @@ export function AuthPanel({
           </label>
         )}
 
-        <label className="field">
+        {!verifying && <label className="field">
           <span>Email</span>
           <input
             type="email"
@@ -137,27 +185,32 @@ export function AuthPanel({
             onChange={(e) => setEmail(e.target.value)}
             placeholder="officer@mediaguard.ai"
           />
-        </label>
+        </label>}
 
-        <label className="field">
+        {!verifying ? <label className="field">
           <span>Password</span>
-          <input
-            type="password"
-            required
-            minLength={mode === 'register' ? 8 : 1}
-            maxLength={128}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Minimum 8 characters"
-          />
-        </label>
+          <input type="password" required minLength={mode === 'register' ? 8 : 1} maxLength={128} value={password}
+            onChange={(e) => setPassword(e.target.value)} placeholder="Minimum 8 characters" />
+        </label> : <label className="field">
+          <span>6-digit verification code</span>
+          <input type="text" required inputMode="numeric" pattern="\d{6}" maxLength={6} autoComplete="one-time-code"
+            value={otp} onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="Enter code" />
+        </label>}
 
         {error && <p className="alert-error" id="auth-error" role="alert">{error}</p>}
 
         <div className="button-row">
           <button className="primary-button" type="submit" disabled={loading}>
-            {loading ? 'Authenticating...' : mode === 'login' ? 'Sign in' : 'Create account'}
+            {loading ? 'Please wait...' : verifying ? 'Verify email' : mode === 'login' ? 'Sign in' : 'Create account'}
           </button>
+          {verifying && <button className="secondary-button" type="button" disabled={loading || cooldown > 0} onClick={async () => {
+            setLoading(true); setError(null)
+            try { const result = await resendVerification(email.trim()); setCooldown(60); setNotice(result.message || 'A new verification code was sent.') }
+            catch (err) { setError(err instanceof Error ? err.message : 'Could not resend verification code') }
+            finally { setLoading(false) }
+          }}>{cooldown > 0 ? `Resend in ${cooldown}s` : 'Resend code'}</button>}
+          {verifying && <button className="secondary-button" type="button" disabled={loading} onClick={() => { setVerifying(false); setMode('register'); setError(null); setNotice('Your verification is still pending. You can resume it here.'); onModeChange?.('register') }}>Back to registration</button>}
+          {verifying && <button className="secondary-button" type="button" disabled={loading} onClick={() => { setMode('login'); setVerifying(false); setError(null); setNotice(null); onModeChange?.('login') }}>Back to Login</button>}
         </div>
       </form>
     </div>

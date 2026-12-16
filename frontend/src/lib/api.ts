@@ -65,6 +65,16 @@ export interface TokenResponse {
   user: UserProfile
 }
 
+export interface RegistrationResponse {
+  message: string
+  email: string
+}
+
+export interface EmailVerificationResponse {
+  message: string
+  email: string
+}
+
 export interface ProjectResponse {
   id: string
   name: string
@@ -595,13 +605,35 @@ export async function registerUser(payload: {
   password: string
   full_name: string
   role: UserRole
-}): Promise<TokenResponse> {
-  const res = await apiRequest<TokenResponse>('/auth/register', {
+}): Promise<RegistrationResponse> {
+  return apiRequest<RegistrationResponse>('/auth/register', {
     method: 'POST',
     body: JSON.stringify(payload),
   }, { refreshOnUnauthorized: false })
-  setStoredSession(res.access_token, res.refresh_token)
-  return res
+}
+
+export async function verifyEmail(payload: { email: string; otp: string }): Promise<EmailVerificationResponse> {
+  return apiRequest<EmailVerificationResponse>('/auth/verify-email', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }, { refreshOnUnauthorized: false })
+}
+
+export async function logoutUser(): Promise<void> {
+  const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)
+  clearStoredSession()
+  if (!refreshToken) return
+  await apiRequest<{ message: string }>('/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  }, { refreshOnUnauthorized: false })
+}
+
+export async function resendVerification(email: string): Promise<RegistrationResponse> {
+  return apiRequest<RegistrationResponse>('/auth/resend-verification', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  }, { refreshOnUnauthorized: false })
 }
 
 export async function loginUser(payload: { email: string; password: string }): Promise<TokenResponse> {

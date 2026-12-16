@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -15,7 +16,16 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
     full_name: str = Field(min_length=2, max_length=255)
-    role: UserRole = "producer"
+    role: Literal["producer"] = "producer"
+
+
+class VerifyEmailRequest(BaseModel):
+    email: EmailStr
+    otp: str = Field(pattern=r"^\d{6}$")
+
+
+class ResendOtpRequest(BaseModel):
+    email: EmailStr
 
 
 class LoginRequest(BaseModel):
@@ -29,6 +39,20 @@ class RefreshRequest(BaseModel):
     """Refresh token exchange request."""
 
     refresh_token: str = Field(min_length=10)
+
+
+class RegistrationResponse(BaseModel):
+    message: str
+    email: EmailStr
+
+
+class EmailVerificationResponse(BaseModel):
+    message: str
+    email: EmailStr
+
+
+class LogoutResponse(BaseModel):
+    message: str = "Signed out."
 
 
 class UserResponse(BaseModel):

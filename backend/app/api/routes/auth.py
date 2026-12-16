@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+import hmac
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from fastapi import APIRouter, Depends, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_app_settings
@@ -14,7 +15,6 @@ from app.core.config import Settings
 from app.core.exceptions import ForbiddenError, UnauthorizedError, ValidationAppError
 from app.core.security import (
     create_token,
-    decode_token,
     get_current_user,
     hash_password,
     record_audit_log,
@@ -22,12 +22,23 @@ from app.core.security import (
 )
 from app.db.session import get_db_session
 from app.models.entities import User
+from app.models.entities import RefreshSession
+from app.services.auth_tokens import (
+    generate_otp, issue_refresh_session, otp_digest, revoke_refresh_session,
+    rotate_refresh_session,
+)
+from app.services.brevo_email import send_verification_otp
 from app.schemas.auth import (
+    EmailVerificationResponse,
     LoginRequest,
     RefreshRequest,
+    RegistrationResponse,
+    ResendOtpRequest,
     RegisterRequest,
     TokenResponse,
     UserResponse,
+    VerifyEmailRequest,
+    LogoutResponse,
 )
 from app.schemas.contracts import UserRole
 
@@ -45,7 +56,7 @@ def _to_user_response(user: User) -> UserResponse:
     )
 
 
-def _issue_tokens(user: User, settings: Settings) -> TokenResponse:
+def _issue_tokens(user: User, settings: Settings, refresh_session: RefreshSession, refresh_token: str) -> TokenResponse:
     access = create_token(
         user_id=user.id,
         email=user.email,
@@ -53,18 +64,11 @@ def _issue_tokens(user: User, settings: Settings) -> TokenResponse:
         token_type="access",
         settings=settings,
         expires_delta=timedelta(minutes=settings.access_token_expire_minutes),
-    )
-    refresh = create_token(
-        user_id=user.id,
-        email=user.email,
-        role=user.role,
-        token_type="refresh",
-        settings=settings,
-        expires_delta=timedelta(days=settings.refresh_token_expire_days),
+        session_id=refresh_session.id,
     )
     return TokenResponse(
         access_token=access,
-        refresh_token=refresh,
+        refresh_token=refresh_token,
         expires_in_seconds=settings.access_token_expire_minutes * 60,
         user=_to_user_response(user),
     )
@@ -72,8 +76,8 @@ def _issue_tokens(user: User, settings: Settings) -> TokenResponse:
 
 @router.post(
     "/register",
-    response_model=TokenResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=RegistrationResponse,
+    status_code=status.HTTP_202_ACCEPTED,
     summary="Register a new platform user",
 )
 async def register_user(
@@ -81,23 +85,25 @@ async def register_user(
     request: Request,
     settings: Settings = Depends(get_app_settings),
     session: AsyncSession = Depends(get_db_session),
-) -> TokenResponse:
-    """Register a user account. First user may register as admin; later admins require admin."""
+) -> RegistrationResponse:
+    """Create an unverified producer account and send an email OTP; no tokens are issued."""
     email_normalized = payload.email.strip().lower()
     existing = await session.execute(select(User).where(User.email == email_normalized))
     if existing.scalar_one_or_none() is not None:
         raise ValidationAppError("An account with this email already exists.")
 
-    total_users = (await session.execute(select(func.count(User.id)))).scalar_one()
-    if payload.role == "admin" and total_users > 0:
-        raise ForbiddenError("Admin accounts cannot be self-registered after initial bootstrap.")
-
+    now = datetime.now(UTC)
+    otp = generate_otp()
     user = User(
         email=email_normalized,
         hashed_password=hash_password(payload.password),
         full_name=payload.full_name.strip(),
         role=payload.role,
         is_active=True,
+        otp_hash=otp_digest(otp, settings.jwt_secret_key),
+        otp_expires_at=now + timedelta(minutes=settings.otp_expire_minutes),
+        otp_resend_after=now + timedelta(seconds=settings.otp_resend_cooldown_seconds),
+        otp_attempts=0,
     )
     session.add(user)
     await session.flush()
@@ -110,9 +116,69 @@ async def register_user(
         details={"role": user.role},
         request=request,
     )
+    await send_verification_otp(settings, user.email, otp)
     await session.commit()
-    await session.refresh(user)
-    return _issue_tokens(user, settings)
+    return RegistrationResponse(message="Verification code sent.", email=user.email)
+
+
+@router.post("/verify-email", response_model=EmailVerificationResponse)
+async def verify_email(
+    payload: VerifyEmailRequest,
+    settings: Settings = Depends(get_app_settings),
+    session: AsyncSession = Depends(get_db_session),
+) -> EmailVerificationResponse:
+    user = (await session.execute(select(User).where(User.email == payload.email.strip().lower()).with_for_update())).scalar_one_or_none()
+    if user is None or user.email_verified_at is not None or user.otp_hash is None:
+        raise UnauthorizedError("Invalid or expired verification code.")
+    now = datetime.now(UTC)
+    expires = user.otp_expires_at
+    if expires is None or (expires.replace(tzinfo=UTC) if expires.tzinfo is None else expires) <= now:
+        user.otp_hash = None
+        await session.commit()
+        raise UnauthorizedError("Invalid or expired verification code.")
+    if user.otp_attempts >= settings.otp_max_attempts:
+        raise UnauthorizedError("Invalid or expired verification code.")
+    if not hmac.compare_digest(user.otp_hash, otp_digest(payload.otp, settings.jwt_secret_key)):
+        user.otp_attempts += 1
+        await session.commit()
+        raise UnauthorizedError("Invalid or expired verification code.")
+    user.email_verified_at = now
+    user.otp_hash = None
+    user.otp_expires_at = None
+    user.otp_resend_after = None
+    await session.commit()
+    return EmailVerificationResponse(message="Email verified. You can now sign in.", email=user.email)
+
+
+@router.post("/resend-verification", response_model=RegistrationResponse)
+async def resend_verification(
+    payload: ResendOtpRequest,
+    settings: Settings = Depends(get_app_settings),
+    session: AsyncSession = Depends(get_db_session),
+) -> RegistrationResponse:
+    user = (await session.execute(select(User).where(User.email == payload.email.strip().lower()).with_for_update())).scalar_one_or_none()
+    if user is None or user.email_verified_at is not None:
+        raise ValidationAppError("Verification request cannot be processed at this time.")
+    if user.otp_attempts >= settings.otp_max_attempts:
+        raise ValidationAppError("Verification request cannot be processed at this time.")
+    now = datetime.now(UTC)
+    cooldown = user.otp_resend_after
+    if cooldown is not None and (cooldown.replace(tzinfo=UTC) if cooldown.tzinfo is None else cooldown) > now:
+        raise ValidationAppError("Verification request cannot be processed at this time.")
+    window = user.otp_resend_window_started_at
+    if window is None or (now - (window.replace(tzinfo=UTC) if window.tzinfo is None else window)) >= timedelta(hours=1):
+        user.otp_resend_count = 0
+        user.otp_resend_window_started_at = now
+    if user.otp_resend_count >= settings.otp_resends_per_hour:
+        raise ValidationAppError("Verification request cannot be processed at this time.")
+    otp = generate_otp()
+    user.otp_hash = otp_digest(otp, settings.jwt_secret_key)
+    user.otp_expires_at = now + timedelta(minutes=settings.otp_expire_minutes)
+    user.otp_resend_after = now + timedelta(seconds=settings.otp_resend_cooldown_seconds)
+    user.otp_resend_count += 1
+    await send_verification_otp(settings, user.email, otp)
+    await session.commit()
+    return RegistrationResponse(message="Verification code sent.", email=user.email)
 
 
 @router.post(
@@ -144,7 +210,11 @@ async def login(
         request=request,
     )
     await session.commit()
-    return _issue_tokens(user, settings)
+    if user.email_verified_at is None:
+        raise UnauthorizedError("Email verification is required before signing in.")
+    refresh_session, raw = await issue_refresh_session(session, user, settings)
+    await session.commit()
+    return _issue_tokens(user, settings, refresh_session, raw)
 
 
 @router.post(
@@ -158,13 +228,19 @@ async def refresh_tokens(
     session: AsyncSession = Depends(get_db_session),
 ) -> TokenResponse:
     """Validate refresh token and issue updated access/refresh tokens."""
-    claims = decode_token(payload.refresh_token, settings, expected_type="refresh")
-    user_id = str(claims["sub"])
-    res = await session.execute(select(User).where(User.id == user_id))
-    user = res.scalar_one_or_none()
-    if user is None or not user.is_active:
-        raise UnauthorizedError("User account not found or inactive.")
-    return _issue_tokens(user, settings)
+    user, replacement, raw = await rotate_refresh_session(session, payload.refresh_token, settings)
+    await session.commit()
+    return _issue_tokens(user, settings, replacement, raw)
+
+
+@router.post("/logout", response_model=LogoutResponse)
+async def logout(
+    payload: RefreshRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> LogoutResponse:
+    await revoke_refresh_session(session, payload.refresh_token)
+    await session.commit()
+    return LogoutResponse()
 
 
 @router.get(

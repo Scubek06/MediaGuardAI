@@ -152,6 +152,7 @@ function PublicAuthPage({ mode }: { mode: 'login' | 'register' }) {
   const { user, acceptUser } = useSession()
   const navigate = useNavigate()
   const location = useLocation()
+  const verificationSuccess = (location.state as { verificationSuccess?: boolean } | null)?.verificationSuccess
   if (user) return <Navigate to="/dashboard" replace />
   const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname
   return (
@@ -161,8 +162,10 @@ function PublicAuthPage({ mode }: { mode: 'login' | 'register' }) {
         <p className="eyebrow">SECURE WORKSPACE</p>
         <h1 id="auth-heading">{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
         <p className="auth-intro">Sign in to manage projects, rights evidence, and audience insights.</p>
+        {mode === 'login' && verificationSuccess && (
+          <p className="muted-copy" role="status">Email verified successfully. You can now log in.</p>
+        )}
         <AuthPanel
-          key={mode}
           user={null}
           initialMode={mode}
           onAuthenticated={(profile) => {
@@ -170,6 +173,7 @@ function PublicAuthPage({ mode }: { mode: 'login' | 'register' }) {
             navigate(from || '/dashboard', { replace: true })
           }}
           onLogout={() => undefined}
+          onVerificationSuccess={() => navigate('/login', { replace: true, state: { verificationSuccess: true } })}
           onModeChange={(nextMode) => navigate(nextMode === 'login' ? '/login' : '/register', { replace: true })}
         />
       </section>

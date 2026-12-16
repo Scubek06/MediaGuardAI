@@ -16,7 +16,7 @@ from app.api.dependencies import get_app_settings
 from app.core.config import Settings
 from app.core.exceptions import ForbiddenError, NotFoundError, UnauthorizedError
 from app.db.session import get_db_session
-from app.models.entities import AuditLog, Project, User
+from app.models.entities import AuditLog, Project, RefreshSession, User
 from app.schemas.contracts import UserRole
 
 _PASSWORD_HASHER = PasswordHash.recommended()
@@ -44,6 +44,7 @@ def create_token(
     token_type: str,
     settings: Settings,
     expires_delta: timedelta,
+    session_id: str | None = None,
 ) -> str:
     """Create a signed JWT access or refresh token."""
     now = datetime.now(UTC)
@@ -55,6 +56,8 @@ def create_token(
         "iat": int(now.timestamp()),
         "exp": int((now + expires_delta).timestamp()),
     }
+    if session_id is not None:
+        payload["sid"] = session_id
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
@@ -87,9 +90,22 @@ async def get_current_user(
 
     payload = decode_token(credentials.credentials, settings, expected_type="access")
     user_id = str(payload["sub"])
+    session_id = payload.get("sid")
+    if not session_id:
+        raise UnauthorizedError("Invalid or revoked authentication session.")
+    auth_session = (await session.execute(
+        select(RefreshSession).where(
+            RefreshSession.id == str(session_id),
+            RefreshSession.user_id == user_id,
+            RefreshSession.revoked_at.is_(None),
+            RefreshSession.expires_at > datetime.now(UTC),
+        )
+    )).scalar_one_or_none()
+    if auth_session is None:
+        raise UnauthorizedError("Invalid or revoked authentication session.")
     result = await session.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or user.email_verified_at is None:
         raise UnauthorizedError("User account not found or inactive.")
     return user
 

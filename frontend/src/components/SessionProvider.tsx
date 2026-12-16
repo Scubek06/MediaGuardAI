@@ -4,6 +4,7 @@ import {
   clearStoredSession,
   getMe,
   hasStoredSession,
+  logoutUser,
   restoreStoredSession,
   type UserProfile,
 } from '../lib/api'
@@ -16,7 +17,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [retryCount, setRetryCount] = useState(0)
 
   const logout = useCallback(() => {
-    clearStoredSession()
+    void logoutUser().catch(() => undefined)
     setUser(null)
     setSessionError(null)
     setState('anonymous')

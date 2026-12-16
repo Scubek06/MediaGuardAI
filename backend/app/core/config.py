@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -46,6 +46,23 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 60
     refresh_token_expire_days: int = 7
+    brevo_api_key: str = ""
+    brevo_sender_email: str = ""
+    brevo_sender_name: str = "MediaGuard AI"
+    otp_expire_minutes: int = 10
+    otp_resend_cooldown_seconds: int = 60
+    otp_max_attempts: int = 5
+    otp_resends_per_hour: int = 5
+
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def reject_placeholder_secret_outside_development(cls, value: str, info: ValidationInfo) -> str:
+        env = info.data.get("app_env", "development")
+        normalized = value.strip().casefold()
+        placeholders = {"", "changeme", "change_me_in_local_env_only"}
+        if env != "development" and (normalized in placeholders or normalized.startswith("change_me_")):
+            raise ValueError("JWT_SECRET_KEY must be explicitly configured outside development.")
+        return value
 
     # Database & Queue (Phase 2)
     database_url: str = "postgresql+asyncpg://mediaguard:mediaguard@localhost:5432/mediaguard"
