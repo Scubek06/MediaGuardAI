@@ -61,6 +61,7 @@ class MediaWorkflowState(TypedDict, total=False):
     transcript_host: str
     transcript_degraded: bool
     scenes: list[dict[str, Any]]
+    ocr_degraded: bool
     similarity_matches: list[dict[str, Any]]
     content_profile: dict[str, Any]
     inventory: dict[str, Any]
@@ -218,11 +219,15 @@ class MediaAnalysisAgent:
         frames_dir = Path(state["frames_dir"])
         file_type = state["file_type"]
         scenes_out: list[dict[str, Any]] = []
+        ocr_degraded = False
 
         if file_type == "video" and file_path.exists():
             sampled = self.frame_processor.process_video(file_path, frames_dir)
             for sc in sampled:
                 ocr = self.frame_processor.ocr_image(sc.frame_path) if sc.frame_path else ""
+                if ocr is None:
+                    ocr_degraded = True
+                    ocr = ""
                 scenes_out.append(
                     {
                         "scene_index": sc.scene_index,
@@ -234,6 +239,9 @@ class MediaAnalysisAgent:
                 )
         elif file_type == "image" and file_path.exists():
             ocr = self.frame_processor.ocr_image(file_path)
+            if ocr is None:
+                ocr_degraded = True
+                ocr = ""
             scenes_out.append(
                 {
                     "scene_index": 0,
@@ -243,7 +251,7 @@ class MediaAnalysisAgent:
                     "ocr_text": ocr,
                 }
             )
-        return {"scenes": scenes_out}
+        return {"scenes": scenes_out, "ocr_degraded": ocr_degraded}
 
     async def _node_similarity(self, state: MediaWorkflowState) -> dict[str, Any]:
         refs = state.get("reference_assets", [])
@@ -328,7 +336,9 @@ class MediaAnalysisAgent:
         provider = "local"
         model = "deterministic-media-analyzer"
         host = "localhost"
-        degraded = bool(state.get("transcript_degraded", False))
+        degraded = bool(
+            state.get("transcript_degraded", False) or state.get("ocr_degraded", False)
+        )
         confidence_note = None
         detected_assets: list[DetectedMediaAsset] = []
         summary = f"Analyzed {state['file_type']} asset '{state['title']}'."

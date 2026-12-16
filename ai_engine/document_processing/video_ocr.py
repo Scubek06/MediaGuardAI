@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import shutil
 import subprocess
@@ -11,6 +12,9 @@ from pathlib import Path
 
 import imagehash
 from PIL import Image
+
+logger = logging.getLogger(__name__)
+TESSERACT_TIMEOUT_SECONDS = 30
 
 
 @dataclass
@@ -91,15 +95,37 @@ class VideoFrameProcessor:
         return scenes
 
     @staticmethod
-    def ocr_image(image_path: Path) -> str:
-        """Extract on-screen text locally via Tesseract if available."""
+    def ocr_image(image_path: Path) -> str | None:
+        """Return OCR text, or None when Tesseract times out."""
         if not shutil.which("tesseract") or not image_path.exists():
             return ""
         try:
             import pytesseract
 
             with Image.open(image_path) as img:
-                return str(pytesseract.image_to_string(img, lang="eng")).strip()
+                return str(
+                    pytesseract.image_to_string(
+                        img,
+                        lang="eng",
+                        timeout=TESSERACT_TIMEOUT_SECONDS,
+                    )
+                ).strip()
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "Tesseract OCR timed out for %s after %s seconds",
+                image_path.name,
+                TESSERACT_TIMEOUT_SECONDS,
+            )
+            return None
+        except RuntimeError as exc:
+            if "timeout" in str(exc).casefold() or "timed out" in str(exc).casefold():
+                logger.warning(
+                    "Tesseract OCR timed out for %s after %s seconds",
+                    image_path.name,
+                    TESSERACT_TIMEOUT_SECONDS,
+                )
+                return None
+            return ""
         except Exception:
             return ""
 

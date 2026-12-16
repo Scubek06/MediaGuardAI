@@ -54,6 +54,26 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const detailAssetId =
     selectedAssetRecord?.project_id === projectId ? selectedAssetRecord.id : null
 
+  const loadTaskStatus = useCallback(async (asset: MediaAsset) => {
+    const requestId = ++taskRequestId.current
+    setTaskStatusAssetId(asset.id)
+    setTaskStatus(null)
+    setTaskStatusError(null)
+    if (!asset.task_id) return
+
+    try {
+      const result = await getTaskStatus(asset.task_id)
+      if (requestId === taskRequestId.current) {
+        setTaskStatusError(null)
+        setTaskStatus(result)
+      }
+    } catch (err) {
+      if (requestId === taskRequestId.current) {
+        setTaskStatusError(err instanceof Error ? err.message : 'Task status is unavailable')
+      }
+    }
+  }, [])
+
   const [title, setTitle] = useState('')
   const [producer, setProducer] = useState('')
   const [territories, setTerritories] = useState('IN, US')
@@ -94,6 +114,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setSimilarityError(null)
       setSimilarity(null)
       setDetailRevision((revision) => revision + 1)
+      if (nextAsset?.task_id) void loadTaskStatus(nextAsset)
     } catch (err) {
       if (requestId === listRequestId.current) {
         setInventoryErrorProjectId(projectId)
@@ -102,7 +123,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     } finally {
       if (requestId === listRequestId.current) setLoading(false)
     }
-  }, [projectId])
+  }, [loadTaskStatus, projectId])
 
   useEffect(() => {
     void Promise.resolve().then(refresh)
@@ -141,22 +162,38 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     }
   }, [detailAssetId, detailRevision])
 
-  async function loadTaskStatus(asset: MediaAsset) {
-    const requestId = ++taskRequestId.current
-    setTaskStatusAssetId(asset.id)
-    setTaskStatus(null)
-    setTaskStatusError(null)
-    if (!asset.task_id) return
+  useEffect(() => {
+    if (
+      taskStatusAssetId !== selectedAssetRecord?.id ||
+      !taskStatus?.id ||
+      !['pending', 'running'].includes(taskStatus.status)
+    ) return
 
-    try {
-      const result = await getTaskStatus(asset.task_id)
-      if (requestId === taskRequestId.current) setTaskStatus(result)
-    } catch (err) {
-      if (requestId === taskRequestId.current) {
+    let active = true
+    let timer: ReturnType<typeof setTimeout>
+    const poll = async () => {
+      try {
+        const result = await getTaskStatus(taskStatus.id)
+        if (!active) return
+        setTaskStatusError(null)
+        setTaskStatus(result)
+        if (result.status === 'pending' || result.status === 'running') {
+          timer = setTimeout(() => void poll(), 2000)
+        } else if (result.status === 'completed') {
+          void refresh()
+        }
+      } catch (err) {
+        if (!active) return
         setTaskStatusError(err instanceof Error ? err.message : 'Task status is unavailable')
+        timer = setTimeout(() => void poll(), 5000)
       }
     }
-  }
+    timer = setTimeout(() => void poll(), 2000)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [refresh, selectedAssetRecord?.id, taskStatus?.id, taskStatus?.status, taskStatusAssetId])
 
   async function handleMediaUpload(e: FormEvent) {
     e.preventDefault()
@@ -191,7 +228,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       const created = await uploadMedia(fd)
       const assetTitle = created.project_metadata.title ?? created.filename
       if (mediaFile) {
-        setMediaSuccess(`Upload and analysis completed for "${assetTitle}" (asset status: ${created.status}).`)
+        setMediaSuccess(`Upload saved for "${assetTitle}". Media analysis is queued.`)
       } else {
         setMediaSuccess(
           `URL registered for "${assetTitle}". The backend stored URL metadata only; it did not download or analyze the video.`,
@@ -201,6 +238,13 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setMediaFile(null)
       setMediaFileInputKey((key) => key + 1)
       setSourceUrl('')
+      selectedAssetId.current = created.id
+      setAssets((current) => [created, ...current.filter((asset) => asset.id !== created.id)])
+      setInventoryProjectId(projectId)
+      setSelectedAssetRecord(created)
+      setTaskStatusAssetId(created.id)
+      setTaskStatus(null)
+      setTaskStatusError(null)
       await refresh()
       selectedAssetId.current = created.id
       setSelectedAssetRecord(created)
@@ -209,7 +253,6 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setSimilarityError(null)
       setSimilarity(null)
       setDetailRevision((revision) => revision + 1)
-      await loadTaskStatus(created)
       onChanged?.()
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : 'Media upload failed')
@@ -510,6 +553,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                   onClick={() => {
                     selectedAssetId.current = a.id
                     setSelectedAssetRecord(a)
+                    void loadTaskStatus(a)
                     setDetailLoading(true)
                     setDetailError(null)
                     setSimilarityError(null)
@@ -571,7 +615,10 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                 )}
 
                 {taskStatusAssetId === selectedAsset.id && taskStatus && (
-                  <p className="muted-copy" role="status">
+                  <p
+                    className={taskStatus.status === 'failed' ? 'alert-error' : 'muted-copy'}
+                    role={taskStatus.status === 'failed' ? 'alert' : 'status'}
+                  >
                     Task status: <strong>{taskStatus.status}</strong>
                     {taskStatus.status_message ? ` — ${taskStatus.status_message}` : ''}
                     {taskStatus.error_message ? ` — ${taskStatus.error_message}` : ''}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -103,10 +104,18 @@ class KnowledgeBaseIndexer:
         embedding_host = "localhost"
         if prepared:
             try:
-                embedding_result = await self.gateway.embed(
-                    texts=[item.text for item in prepared],
-                    confidential=confidential,
+                embedding_result = await asyncio.wait_for(
+                    self.gateway.embed(
+                        texts=[item.text for item in prepared],
+                        confidential=confidential,
+                    ),
+                    timeout=self.gateway.config.settings.default_timeout_seconds,
                 )
+            except TimeoutError as exc:
+                raise KBIndexingError(
+                    "Embedding preparation timed out; existing Knowledge Base entries were "
+                    "preserved. Retry synchronization when the embedding provider is available."
+                ) from exc
             except Exception as exc:
                 raise KBIndexingError(
                     "Embedding preparation failed; existing Knowledge Base entries were "

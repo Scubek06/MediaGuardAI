@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,6 +25,9 @@ from app.rag.retriever import HybridRetriever
 class _EmbeddingGateway:
     def __init__(self, *, failure: Exception | None = None) -> None:
         self.failure = failure
+        self.config = SimpleNamespace(
+            settings=SimpleNamespace(default_timeout_seconds=1.0)
+        )
 
     async def embed(self, *, texts: list[str], confidential: bool = False) -> Any:
         if self.failure:
@@ -37,6 +41,13 @@ class _EmbeddingGateway:
             host="test-provider",
             degraded=False,
         )
+
+
+class _StalledEmbeddingGateway:
+    config = SimpleNamespace(settings=SimpleNamespace(default_timeout_seconds=0.01))
+
+    async def embed(self, *, texts: list[str], confidential: bool = False) -> Any:
+        await asyncio.Event().wait()
 
 
 def _chunk(
@@ -291,6 +302,39 @@ async def test_embedding_failure_preserves_existing_source_chunks(tmp_path) -> N
                     source_type="contract_clause",
                     source_id="contract-1",
                     documents=[IndexDocument("corrected clause")],
+                    confidential=True,
+                )
+
+            rows = (
+                await session.execute(
+                    select(KBChunk).where(KBChunk.source_id == "contract-1")
+                )
+            ).scalars().all()
+            assert [row.text for row in rows] == ["previous approved clause"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_embedding_timeout_preserves_existing_source_chunks(tmp_path) -> None:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'kb-timeout.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with session_factory() as session:
+            session.add(_chunk("previous approved clause"))
+            await session.commit()
+
+            indexer = KnowledgeBaseIndexer(_StalledEmbeddingGateway())
+            with pytest.raises(KBIndexingError, match="timed out"):
+                await indexer.replace_source_chunks(
+                    session,
+                    project_id="project-1",
+                    source_type="contract_clause",
+                    source_id="contract-1",
+                    documents=[IndexDocument("replacement clause")],
                     confidential=True,
                 )
 

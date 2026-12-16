@@ -13,12 +13,22 @@ from typing import Any
 
 from ai_engine.document_processing.media_meta import TechnicalMetadataExtractor
 from ai_engine.document_processing.video_ocr import SimilarityService
-from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.media_analysis import MediaAnalysisAgent
-from app.api.dependencies import get_app_settings, get_llm_gateway
+from app.api.dependencies import get_app_settings, get_db_manager, get_llm_gateway
 from app.core.config import Settings
 from app.core.exceptions import NotFoundError, ValidationAppError
 from app.core.gateway.router import LLMGateway
@@ -28,7 +38,7 @@ from app.core.security import (
     require_roles,
     verify_project_access,
 )
-from app.db.session import get_db_session
+from app.db.session import DatabaseManager, get_db_session
 from app.models.entities import (
     AIAgentLog,
     AITask,
@@ -187,17 +197,24 @@ async def _run_media_pipeline(
     gateway: LLMGateway,
     asset: MediaAsset,
     title: str,
-) -> str:
-    task = AITask(
-        project_id=asset.project_id,
-        task_type="media_processing",
-        status="running",
-        progress=10,
-        status_message="Running Media Analysis Agent pipeline",
-        input_payload={"asset_id": asset.id},
-        started_at=datetime.now(UTC),
-    )
-    session.add(task)
+    task: AITask | None = None,
+) -> tuple[str, str]:
+    if task is None:
+        task = AITask(
+            project_id=asset.project_id,
+            task_type="media_processing",
+            status="running",
+            progress=10,
+            status_message="Running Media Analysis Agent pipeline",
+            input_payload={"asset_id": asset.id},
+            started_at=datetime.now(UTC),
+        )
+        session.add(task)
+    else:
+        task.status = "running"
+        task.progress = 10
+        task.status_message = "Running Media Analysis Agent pipeline"
+        task.started_at = datetime.now(UTC)
     await session.flush()
 
     refs = (
@@ -322,31 +339,169 @@ async def _run_media_pipeline(
         )
     )
 
+    transcript_lines = " ".join(
+        str(s.get("text", "")) for s in state.get("transcript_segments", [])
+    )
+    ocr_lines = " ".join(str(s.get("ocr_text", "")) for s in state.get("scenes", []))
+    kb_text = (
+        f"Media Asset '{title}' ({asset.file_type}): "
+        f"{asset.content_profile.get('summary', '')} "
+        f"Transcript: {transcript_lines} On-screen OCR: {ocr_lines}"
+    ).strip()
+
+    return task.id, kb_text
+
+
+async def _index_media_source(
+    *,
+    database_manager: DatabaseManager,
+    gateway: LLMGateway,
+    project_id: str,
+    asset_id: str,
+    file_type: str,
+    confidential: bool,
+    text: str,
+) -> None:
+    if not text:
+        return
     try:
-        transcript_lines = " ".join(
-            str(s.get("text", "")) for s in state.get("transcript_segments", [])
-        )
-        ocr_lines = " ".join(str(s.get("ocr_text", "")) for s in state.get("scenes", []))
-        kb_text = (
-            f"Media Asset '{title}' ({asset.file_type}): "
-            f"{asset.content_profile.get('summary', '')} "
-            f"Transcript: {transcript_lines} On-screen OCR: {ocr_lines}"
-        ).strip()
-        if kb_text:
+        async with database_manager.session_factory() as session:
             await KnowledgeBaseIndexer(gateway).index_source(
                 session,
-                project_id=asset.project_id,
+                project_id=project_id,
                 source_type="media_transcript",
-                source_id=asset.id,
-                content_id=asset.id,
-                document_type=asset.file_type,
-                text=kb_text,
-                confidential=asset.confidential,
+                source_id=asset_id,
+                content_id=asset_id,
+                document_type=file_type,
+                text=text,
+                confidential=confidential,
             )
+            await session.commit()
     except KBIndexingError as exc:
-        logger.error("Knowledge Base indexing failed for media asset %s: %s", asset.id, exc)
+        logger.error("Knowledge Base indexing failed for media asset %s: %s", asset_id, exc)
+    except Exception:
+        logger.exception("Knowledge Base indexing failed for media asset %s", asset_id)
 
-    return task.id
+
+async def _record_media_task_failure(
+    *,
+    database_manager: DatabaseManager,
+    asset_id: str,
+    task_id: str,
+    phase: str,
+) -> None:
+    async with database_manager.session_factory() as session:
+        task = await session.get(AITask, task_id)
+        asset = await session.get(MediaAsset, asset_id)
+        if task is not None and task.status == "completed":
+            logger.warning(
+                "Not overwriting completed media task after a later failure (task_id=%s)",
+                task_id,
+            )
+            return
+        if task is None and asset is None:
+            logger.error(
+                "Cannot persist media failure; task and asset are missing "
+                "(task_id=%s, asset_id=%s)",
+                task_id,
+                asset_id,
+            )
+            return
+
+        if task is not None:
+            task.status = "failed"
+            task.progress = max(0, min(100, task.progress or 0))
+            task.status_message = (
+                "Media processing could not start"
+                if phase == "setup"
+                else "Media processing failed"
+            )
+            task.error_message = (
+                f"{task.status_message}. Contact support with task ID {task_id}."
+            )
+            task.completed_at = datetime.now(UTC)
+        if asset is not None:
+            asset.status = "failed"
+        await session.commit()
+
+
+async def _process_media_task(
+    *,
+    database_manager: DatabaseManager,
+    settings: Settings,
+    gateway: LLMGateway,
+    asset_id: str,
+    task_id: str,
+) -> None:
+    phase = "setup"
+    kb_text = ""
+    try:
+        async with database_manager.session_factory() as session:
+            task = await session.get(AITask, task_id)
+            if task is None:
+                raise LookupError("Media task record is missing")
+            if task.status == "completed":
+                logger.info("Skipping already completed media task (task_id=%s)", task_id)
+                return
+
+            asset = await session.get(MediaAsset, asset_id)
+            if asset is None:
+                raise LookupError("Media asset record is missing")
+            meta = (
+                await session.execute(
+                    select(MediaMetadata).where(MediaMetadata.asset_id == asset.id)
+                )
+            ).scalar_one_or_none()
+            task.status = "running"
+            task.progress = 10
+            task.status_message = "Running Media Analysis Agent pipeline"
+            task.started_at = datetime.now(UTC)
+            asset.status = "processing"
+            await session.commit()
+
+            phase = "processing"
+            _, kb_text = await _run_media_pipeline(
+                session=session,
+                settings=settings,
+                gateway=gateway,
+                asset=asset,
+                title=meta.title if meta else asset.filename,
+                task=task,
+            )
+            await session.commit()
+    except Exception as exc:
+        logger.exception(
+            "Media task %s failed during %s (asset_id=%s)",
+            task_id,
+            phase,
+            asset_id,
+        )
+        try:
+            await _record_media_task_failure(
+                database_manager=database_manager,
+                asset_id=asset_id,
+                task_id=task_id,
+                phase=phase,
+            )
+        except Exception:
+            logger.exception(
+                "Could not record failure for media task %s after %s "
+                "(original error type: %s)",
+                task_id,
+                phase,
+                type(exc).__name__,
+            )
+        return
+
+    await _index_media_source(
+        database_manager=database_manager,
+        gateway=gateway,
+        project_id=asset.project_id,
+        asset_id=asset.id,
+        file_type=asset.file_type,
+        confidential=asset.confidential,
+        text=kb_text,
+    )
 
 
 @router.post(
@@ -357,6 +512,7 @@ async def _run_media_pipeline(
 )
 async def upload_media(
     request: Request,
+    background_tasks: BackgroundTasks,
     project_id: str = Form(...),
     title: str = Form(...),
     producer: str | None = Form(default=None),
@@ -373,6 +529,7 @@ async def upload_media(
     file: UploadFile | None = File(default=None),
     current_user: User = Depends(require_roles("producer", "rights_officer")),
     settings: Settings = Depends(get_app_settings),
+    database_manager: DatabaseManager = Depends(get_db_manager),
     gateway: LLMGateway = Depends(get_llm_gateway),
     session: AsyncSession = Depends(get_db_session),
 ) -> MediaAssetResponse:
@@ -430,7 +587,7 @@ async def upload_media(
         checksum_sha256=checksum,
         file_size_bytes=size_bytes,
         confidential=confidential,
-        status="uploaded",
+        status="processing" if auto_process else "uploaded",
         technical_metadata=tech_meta,
     )
     session.add(asset)
@@ -455,13 +612,17 @@ async def upload_media(
 
     task_id: str | None = None
     if auto_process:
-        task_id = await _run_media_pipeline(
-            session=session,
-            settings=settings,
-            gateway=gateway,
-            asset=asset,
-            title=meta.title,
+        task = AITask(
+            project_id=project_id,
+            task_type="media_processing",
+            status="pending",
+            progress=0,
+            status_message="Queued for media processing",
+            input_payload={"asset_id": asset.id},
         )
+        session.add(task)
+        await session.flush()
+        task_id = task.id
 
     await record_audit_log(
         session,
@@ -475,7 +636,17 @@ async def upload_media(
     )
     await session.commit()
     await session.refresh(asset)
-    return await _serialize_media_asset(session, asset, task_id=task_id)
+    response = await _serialize_media_asset(session, asset, task_id=task_id)
+    if task_id is not None:
+        background_tasks.add_task(
+            _process_media_task,
+            database_manager=database_manager,
+            settings=settings,
+            gateway=gateway,
+            asset_id=asset.id,
+            task_id=task_id,
+        )
+    return response
 
 
 @router.get(
@@ -500,7 +671,22 @@ async def list_media_assets(
         .scalars()
         .all()
     )
-    return [await _serialize_media_asset(session, row) for row in rows]
+    tasks = (
+        await session.execute(
+            select(AITask)
+            .where(AITask.project_id == project_id, AITask.task_type == "media_processing")
+            .order_by(AITask.created_at.desc())
+        )
+    ).scalars().all()
+    task_ids_by_asset: dict[str, str] = {}
+    for task in tasks:
+        asset_id = task.input_payload.get("asset_id")
+        if asset_id:
+            task_ids_by_asset.setdefault(str(asset_id), task.id)
+    return [
+        await _serialize_media_asset(session, row, task_id=task_ids_by_asset.get(row.id))
+        for row in rows
+    ]
 
 
 @router.get(
@@ -531,6 +717,7 @@ async def process_media_asset(
     asset_id: str,
     current_user: User = Depends(require_roles("producer", "rights_officer")),
     settings: Settings = Depends(get_app_settings),
+    database_manager: DatabaseManager = Depends(get_db_manager),
     gateway: LLMGateway = Depends(get_llm_gateway),
     session: AsyncSession = Depends(get_db_session),
 ) -> MediaAssetResponse:
@@ -543,7 +730,7 @@ async def process_media_asset(
     meta = (
         await session.execute(select(MediaMetadata).where(MediaMetadata.asset_id == asset.id))
     ).scalar_one_or_none()
-    task_id = await _run_media_pipeline(
+    task_id, kb_text = await _run_media_pipeline(
         session=session,
         settings=settings,
         gateway=gateway,
@@ -552,7 +739,17 @@ async def process_media_asset(
     )
     await session.commit()
     await session.refresh(asset)
-    return await _serialize_media_asset(session, asset, task_id=task_id)
+    response = await _serialize_media_asset(session, asset, task_id=task_id)
+    await _index_media_source(
+        database_manager=database_manager,
+        gateway=gateway,
+        project_id=asset.project_id,
+        asset_id=asset.id,
+        file_type=asset.file_type,
+        confidential=asset.confidential,
+        text=kb_text,
+    )
+    return response
 
 
 @router.post(
