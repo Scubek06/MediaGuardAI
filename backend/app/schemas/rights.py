@@ -16,6 +16,10 @@ class ClauseCorrectionInput(BaseModel):
     clause_id: str
     review_status: Literal["confirmed", "corrected"] = "confirmed"
     clause_type: str | None = None
+    parties: list[str] | None = None
+    owner: str | None = None
+    licence_type: str | None = None
+    duration: str | None = None
     territory: str | None = None
     start_date: date | None = None
     end_date: date | None = None
@@ -23,7 +27,9 @@ class ClauseCorrectionInput(BaseModel):
     permitted_media: list[str] | None = None
     commercial_rights: bool | None = None
     modification_rights: bool | None = None
+    attribution: str | None = None
     restrictions: str | None = None
+    renewal_termination: str | None = None
     text_span: str | None = None
 
 
@@ -46,6 +52,10 @@ class ContractResponse(BaseModel):
     page_count: int
     confidential: bool
     status: str
+    parties: list[dict[str, str]] = Field(default_factory=list)
+    kb_sync_status: str = "pending_review"
+    kb_sync_error: str | None = None
+    kb_synced_at: datetime | None = None
     extracted_text_preview: str = ""
     clauses: list[dict[str, Any]] = Field(default_factory=list)
     audit: dict[str, Any] = Field(default_factory=dict)

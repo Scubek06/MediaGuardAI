@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from datetime import UTC, date, datetime
@@ -39,11 +40,12 @@ from app.models.entities import (
     SimilarityMatch,
     User,
 )
-from app.rag.indexer import KnowledgeBaseIndexer
+from app.rag.indexer import KBIndexingError, KnowledgeBaseIndexer
 from app.schemas.media import MediaAssetResponse, ReferenceAssetResponse
 from app.utils.validation import MEDIA_EXTENSIONS, validate_and_save_upload
 
 router = APIRouter(tags=["Modules 1 & 2: Media"])
+logger = logging.getLogger(__name__)
 
 _YOUTUBE_ID_RE = re.compile(
     r"(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})"
@@ -341,8 +343,8 @@ async def _run_media_pipeline(
                 text=kb_text,
                 confidential=asset.confidential,
             )
-    except Exception:
-        pass
+    except KBIndexingError as exc:
+        logger.error("Knowledge Base indexing failed for media asset %s: %s", asset.id, exc)
 
     return task.id
 

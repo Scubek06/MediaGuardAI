@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   analyzeAudienceFile,
   analyzeAudienceJson,
@@ -21,7 +21,7 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
@@ -37,12 +37,11 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
     } finally {
       setLoading(false)
     }
-  }
+  }, [projectId])
 
   useEffect(() => {
-    void refresh()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
+    void Promise.resolve().then(refresh)
+  }, [refresh])
 
   async function handleFileSubmit(e: FormEvent) {
     e.preventDefault()

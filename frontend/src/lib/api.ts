@@ -65,7 +65,7 @@ export interface TokenResponse {
   user: UserProfile
 }
 
-export interface ProjectSummary {
+export interface ProjectResponse {
   id: string
   name: string
   description: string | null
@@ -73,6 +73,9 @@ export interface ProjectSummary {
   status: string
   created_at: string
   updated_at: string
+}
+
+export interface ProjectSummary extends ProjectResponse {
   media_count: number
   contract_count: number
   open_flags_count: number
@@ -83,6 +86,29 @@ export interface ProjectSummary {
     top_topics: string[]
     degraded: boolean
   } | null
+}
+
+export interface ProjectListResponse {
+  items: ProjectSummary[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface MediaSimilarityMatch {
+  id: string
+  reference_asset_id: string
+  score: number
+  method: string
+  timestamp_range?: string | null
+  indicator_only: boolean
+  disclaimer: string
+}
+
+export interface MediaSimilarityResponse {
+  asset_id: string
+  disclaimer: string
+  matches: MediaSimilarityMatch[]
 }
 
 export interface MediaAsset {
@@ -150,15 +176,7 @@ export interface MediaAsset {
     frame_path?: string | null
     ocr_text?: string | null
   }>
-  similarity_matches: Array<{
-    id: string
-    reference_asset_id: string
-    score: number
-    method: string
-    timestamp_range?: string | null
-    indicator_only: boolean
-    disclaimer: string
-  }>
+  similarity_matches: MediaSimilarityMatch[]
   audit: {
     provider: string
     model: string
@@ -166,6 +184,7 @@ export interface MediaAsset {
     degraded: boolean
     confidence_note?: string | null
   }
+  task_id?: string | null
   created_at: string
 }
 
@@ -196,7 +215,9 @@ export interface ContractClause {
   permitted_media: string[]
   commercial_rights: boolean | null
   modification_rights: boolean | null
+  attribution: string | null
   restrictions: string | null
+  renewal_termination: string | null
   source_page: number
   text_span: string
   extraction_confidence: number
@@ -216,6 +237,10 @@ export interface ContractRecord {
   page_count: number
   confidential: boolean
   status: string
+  parties: Array<{ party_name: string; party_role: string }>
+  kb_sync_status: string
+  kb_sync_error: string | null
+  kb_synced_at: string | null
   extracted_text_preview: string
   clauses: ContractClause[]
   audit: {
@@ -318,10 +343,14 @@ export interface RagChatResult {
     chunk_id: string
     source_type: string
     source_id: string
+    content_id: string | null
+    document_type: string | null
     text: string
     score: number
     embedding_model: string
     embedding_host: string
+    confidential: boolean
+    metadata_json: Record<string, unknown>
   }>
   recommendations: Array<{
     recommendation_id: string
@@ -339,6 +368,7 @@ export interface RagChatResult {
     model: string
     host: string
     degraded: boolean
+    confidential_evidence_used?: boolean
   }
 }
 
@@ -346,7 +376,16 @@ export interface KBChunkItem {
   id: string
   source_type: string
   source_id: string
+  content_id: string | null
   document_type: string | null
+  confidential: boolean
+  metadata_json: Record<string, unknown>
+  source_title: string | null
+  source_filename: string | null
+  clause_id: string | null
+  page_number: number | null
+  text_span: string | null
+  review_status: string | null
   chunk_index: number
   text: string
   embedding_model: string
@@ -408,8 +447,37 @@ export interface ProjectHistory {
   }>
 }
 
+export interface TaskStatus {
+  id: string
+  project_id: string
+  task_type: string
+  status: string
+  progress: number
+  status_message: string | null
+  result_payload: Record<string, unknown>
+  error_message: string | null
+  started_at: string | null
+  completed_at: string | null
+  created_at: string
+  updated_at: string
+}
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api'
 const TOKEN_STORAGE_KEY = 'mediaguard_access_token'
+const REFRESH_TOKEN_STORAGE_KEY = 'mediaguard_refresh_token'
+const SESSION_EXPIRED_EVENT = 'mediaguard:session-expired'
+
+let refreshRequest: Promise<boolean> | null = null
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY)
@@ -420,10 +488,75 @@ export function setStoredToken(token: string | null): void {
     localStorage.setItem(TOKEN_STORAGE_KEY, token)
   } else {
     localStorage.removeItem(TOKEN_STORAGE_KEY)
+    localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
   }
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+export function setStoredSession(accessToken: string, refreshToken: string): void {
+  localStorage.setItem(TOKEN_STORAGE_KEY, accessToken)
+  localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken)
+}
+
+export function clearStoredSession(): void {
+  localStorage.removeItem(TOKEN_STORAGE_KEY)
+  localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
+}
+
+export function hasStoredSession(): boolean {
+  return Boolean(getStoredToken() || localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY))
+}
+
+function notifySessionExpired(): void {
+  clearStoredSession()
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+  }
+}
+
+async function refreshStoredSession(): Promise<boolean> {
+  if (refreshRequest) return refreshRequest
+
+  refreshRequest = (async () => {
+    try {
+      const refreshToken = localStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)
+      if (!refreshToken) return false
+      const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      })
+      if (!response.ok) return false
+      const tokens = (await response.json()) as TokenResponse
+      setStoredSession(tokens.access_token, tokens.refresh_token)
+      return true
+    } catch {
+      return false
+    } finally {
+      refreshRequest = null
+    }
+  })()
+
+  return refreshRequest
+}
+
+export async function restoreStoredSession(): Promise<boolean> {
+  if (getStoredToken()) return true
+  return refreshStoredSession()
+}
+
+function extractErrorMessage(body: unknown, fallback: string): string {
+  if (typeof body !== 'object' || body === null) return fallback
+  const payload = body as { error?: { message?: unknown }; detail?: unknown }
+  if (typeof payload.error?.message === 'string') return payload.error.message
+  if (typeof payload.detail === 'string') return payload.detail
+  return fallback
+}
+
+async function apiRequest<T>(
+  path: string,
+  init: RequestInit = {},
+  options: { refreshOnUnauthorized?: boolean; retriedAfterRefresh?: boolean } = {},
+): Promise<T> {
   const token = getStoredToken()
   const headers = new Headers(init.headers)
   if (token) {
@@ -434,26 +567,27 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  if (response.status === 401 && options.retriedAfterRefresh) {
+    notifySessionExpired()
+  } else if (response.status === 401 && options.refreshOnUnauthorized !== false) {
+    const refreshed = await refreshStoredSession()
+    if (refreshed) return apiRequest<T>(path, init, { refreshOnUnauthorized: false, retriedAfterRefresh: true })
+    notifySessionExpired()
+  }
   if (!response.ok) {
     let message = `Request failed (${response.status})`
     try {
-      const errBody = (await response.json()) as {
-        error?: { message?: string }
-        detail?: string
-      }
-      message = errBody.error?.message ?? errBody.detail ?? message
+      message = extractErrorMessage(await response.json(), message)
     } catch {
       // keep default status error message
     }
-    throw new Error(message)
+    throw new ApiError(message, response.status)
   }
   return (await response.json()) as T
 }
 
 export async function getSystemHealth(signal?: AbortSignal): Promise<SystemHealth> {
-  const response = await fetch(`${API_BASE_URL}/system/health`, { signal })
-  if (!response.ok) throw new Error(`Health request failed with status ${response.status}`)
-  return (await response.json()) as SystemHealth
+  return apiRequest<SystemHealth>('/system/health', { signal })
 }
 
 export async function registerUser(payload: {
@@ -465,8 +599,8 @@ export async function registerUser(payload: {
   const res = await apiRequest<TokenResponse>('/auth/register', {
     method: 'POST',
     body: JSON.stringify(payload),
-  })
-  setStoredToken(res.access_token)
+  }, { refreshOnUnauthorized: false })
+  setStoredSession(res.access_token, res.refresh_token)
   return res
 }
 
@@ -474,8 +608,8 @@ export async function loginUser(payload: { email: string; password: string }): P
   const res = await apiRequest<TokenResponse>('/auth/login', {
     method: 'POST',
     body: JSON.stringify(payload),
-  })
-  setStoredToken(res.access_token)
+  }, { refreshOnUnauthorized: false })
+  setStoredSession(res.access_token, res.refresh_token)
   return res
 }
 
@@ -483,15 +617,48 @@ export async function getMe(): Promise<UserProfile> {
   return apiRequest<UserProfile>('/auth/me')
 }
 
-export async function listProjects(): Promise<{ items: ProjectSummary[]; total: number }> {
-  return apiRequest<{ items: ProjectSummary[]; total: number }>('/projects?limit=50&offset=0')
+export async function getProject(projectId: string): Promise<ProjectSummary> {
+  return apiRequest<ProjectSummary>(`/projects/${encodeURIComponent(projectId)}`)
+}
+
+export async function getMediaAsset(assetId: string): Promise<MediaAsset> {
+  return apiRequest<MediaAsset>(`/media/${encodeURIComponent(assetId)}`)
+}
+
+export async function getMediaSimilarity(assetId: string): Promise<MediaSimilarityResponse> {
+  return apiRequest<MediaSimilarityResponse>(`/media/${encodeURIComponent(assetId)}/similarity`)
+}
+
+export async function getContract(contractId: string): Promise<ContractRecord> {
+  return apiRequest<ContractRecord>(`/contracts/${encodeURIComponent(contractId)}`)
+}
+
+export async function getVerification(requestId: string): Promise<VerificationResult> {
+  return apiRequest<VerificationResult>(`/rights/${encodeURIComponent(requestId)}`)
+}
+
+export async function getAudienceInsight(contentId: string): Promise<AudienceInsight> {
+  return apiRequest<AudienceInsight>(`/audience/${encodeURIComponent(contentId)}`)
+}
+
+export async function getReport(reportId: string): Promise<ReportItem> {
+  return apiRequest<ReportItem>(`/reports/${encodeURIComponent(reportId)}`)
+}
+
+export async function getTaskStatus(taskId: string): Promise<TaskStatus> {
+  return apiRequest<TaskStatus>(`/tasks/${encodeURIComponent(taskId)}`)
+}
+
+export async function listProjects(limit = 50, offset = 0): Promise<ProjectListResponse> {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  return apiRequest<ProjectListResponse>(`/projects?${query.toString()}`)
 }
 
 export async function createProject(payload: {
   name: string
   description?: string
-}): Promise<ProjectSummary> {
-  return apiRequest<ProjectSummary>('/projects', {
+}): Promise<ProjectResponse> {
+  return apiRequest<ProjectResponse>('/projects', {
     method: 'POST',
     body: JSON.stringify(payload),
   })
@@ -510,7 +677,7 @@ export async function listMedia(projectId: string): Promise<MediaAsset[]> {
 }
 
 export async function processMedia(assetId: string): Promise<MediaAsset> {
-  return apiRequest<MediaAsset>(`/media/${assetId}/process`, { method: 'POST' })
+  return apiRequest<MediaAsset>(`/media/${encodeURIComponent(assetId)}/process`, { method: 'POST' })
 }
 
 export async function uploadReferenceAsset(formData: FormData): Promise<ReferenceAsset> {
@@ -539,9 +706,21 @@ export async function confirmContract(
     clauses: Array<{
       clause_id: string
       review_status: 'confirmed' | 'corrected'
+      clause_type?: string | null
+      parties?: string[] | null
+      owner?: string | null
+      licence_type?: string | null
+      duration?: string | null
       territory?: string | null
+      start_date?: string | null
+      end_date?: string | null
+      exclusivity?: string | null
+      permitted_media?: string[] | null
       commercial_rights?: boolean | null
       modification_rights?: boolean | null
+      attribution?: string | null
+      restrictions?: string | null
+      renewal_termination?: string | null
       text_span?: string | null
     }>
     confirm_all_remaining: boolean
@@ -550,6 +729,12 @@ export async function confirmContract(
   return apiRequest<ContractRecord>(`/contracts/${contractId}/confirm`, {
     method: 'POST',
     body: JSON.stringify(payload),
+  })
+}
+
+export async function retryContractKbSync(contractId: string): Promise<ContractRecord> {
+  return apiRequest<ContractRecord>(`/contracts/${encodeURIComponent(contractId)}/kb-sync`, {
+    method: 'POST',
   })
 }
 
@@ -638,12 +823,7 @@ export async function listReports(projectId: string): Promise<ReportItem[]> {
 }
 
 export async function downloadReportFile(reportId: string, filename: string): Promise<void> {
-  const token = getStoredToken()
-  const headers = new Headers()
-  if (token) headers.set('Authorization', `Bearer ${token}`)
-  const resp = await fetch(`${API_BASE_URL}/reports/${reportId}/download`, { headers })
-  if (!resp.ok) throw new Error(`Download failed (${resp.status})`)
-  const blob = await resp.blob()
+  const blob = await apiDownload(`/reports/${encodeURIComponent(reportId)}/download`)
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -652,6 +832,30 @@ export async function downloadReportFile(reportId: string, filename: string): Pr
   a.click()
   a.remove()
   URL.revokeObjectURL(url)
+}
+
+async function apiDownload(path: string): Promise<Blob> {
+  const token = getStoredToken()
+  const headers = new Headers()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  let response = await fetch(`${API_BASE_URL}${path}`, { headers })
+  if (response.status === 401 && await refreshStoredSession()) {
+    headers.set('Authorization', `Bearer ${getStoredToken()}`)
+    response = await fetch(`${API_BASE_URL}${path}`, { headers })
+    if (response.status === 401) notifySessionExpired()
+  } else if (response.status === 401) {
+    notifySessionExpired()
+  }
+  if (!response.ok) {
+    let message = `Download failed (${response.status})`
+    try {
+      message = extractErrorMessage(await response.json(), message)
+    } catch {
+      // Keep the status-based download error.
+    }
+    throw new ApiError(message, response.status)
+  }
+  return response.blob()
 }
 
 export async function getAdminProviders(): Promise<{

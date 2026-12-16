@@ -78,6 +78,8 @@ class InsightRecommendationAgent:
                     "score": c.score,
                     "embedding_model": c.embedding_model,
                     "embedding_host": c.embedding_host,
+                    "metadata_json": c.metadata_json,
+                    "confidential": c.confidential,
                 }
                 for c in chunks
             ],
@@ -141,7 +143,8 @@ class InsightRecommendationAgent:
         by_chunk_id = {str(c["chunk_id"]): c for c in chunks}
         evidence_block = "\n\n".join(
             f"[evidence_id={c['chunk_id']} | source_type={c['source_type']} | "
-            f"source_id={c['source_id']} | score={c['score']}]\n{c['text']}"
+            f"source_id={c['source_id']} | score={c['score']} | "
+            f"source_metadata={c.get('metadata_json', {})}]\n{c['text']}"
             for c in chunks
         )
         wrapped = wrap_untrusted_content(evidence_block, source_label="kb_evidence")

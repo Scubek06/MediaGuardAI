@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   downloadReportFile,
   generateReport,
@@ -44,8 +44,9 @@ export function ReportsSystemPanel({
   const [probeResults, setProbeResults] = useState<
     Array<{ capability: string; provider: string; model: string; healthy: boolean; detail: string }>
   >([])
+  const userRole = user?.role
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
     setError(null)
     try {
       const [repList, hist] = await Promise.all([
@@ -54,7 +55,7 @@ export function ReportsSystemPanel({
       ])
       setReports(repList)
       setHistory(hist)
-      if (user?.role === 'admin') {
+      if (userRole === 'admin') {
         const [prov, usersRes] = await Promise.all([getAdminProviders(), listAdminUsers()])
         setAdminCaps(prov.capabilities)
         setAdminUsers(usersRes.items)
@@ -62,12 +63,11 @@ export function ReportsSystemPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load reports')
     }
-  }
+  }, [projectId, userRole])
 
   useEffect(() => {
-    void refresh()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, user?.role])
+    void Promise.resolve().then(refresh)
+  }, [refresh])
 
   async function handleGenerate(e: FormEvent) {
     e.preventDefault()

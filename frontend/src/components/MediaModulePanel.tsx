@@ -1,13 +1,25 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import {
+  getMediaAsset,
+  getMediaSimilarity,
+  getTaskStatus,
   listMedia,
   listReferenceAssets,
   processMedia,
   uploadMedia,
   uploadReferenceAsset,
   type MediaAsset,
+  type MediaSimilarityResponse,
   type ReferenceAsset,
+  type TaskStatus,
 } from '../lib/api'
+import {
+  MEDIA_FILE_EXTENSIONS,
+  MAX_MEDIA_UPLOAD_SIZE_MB,
+  REFERENCE_FILE_EXTENSIONS,
+  validateMediaSelection,
+  validateReferenceSelection,
+} from '../lib/mediaValidation'
 
 interface MediaModulePanelProps {
   projectId: string
@@ -17,11 +29,30 @@ interface MediaModulePanelProps {
 export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps) {
   const [assets, setAssets] = useState<MediaAsset[]>([])
   const [references, setReferences] = useState<ReferenceAsset[]>([])
-  const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null)
+  const [selectedAssetRecord, setSelectedAssetRecord] = useState<MediaAsset | null>(null)
+  const [similarity, setSimilarity] = useState<MediaSimilarityResponse | null>(null)
+  const [taskStatus, setTaskStatus] = useState<TaskStatus | null>(null)
+  const [taskStatusAssetId, setTaskStatusAssetId] = useState<string | null>(null)
+  const [inventoryProjectId, setInventoryProjectId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [success, setSuccess] = useState<string | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [operation, setOperation] = useState<'media' | 'reference' | 'processing' | null>(null)
+  const [inventoryError, setInventoryError] = useState<string | null>(null)
+  const [inventoryErrorProjectId, setInventoryErrorProjectId] = useState<string | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
+  const [similarityError, setSimilarityError] = useState<string | null>(null)
+  const [taskStatusError, setTaskStatusError] = useState<string | null>(null)
+  const [mediaError, setMediaError] = useState<string | null>(null)
+  const [referenceError, setReferenceError] = useState<string | null>(null)
+  const [mediaSuccess, setMediaSuccess] = useState<string | null>(null)
+  const [referenceSuccess, setReferenceSuccess] = useState<string | null>(null)
+  const [detailRevision, setDetailRevision] = useState(0)
+  const listRequestId = useRef(0)
+  const detailRequestId = useRef(0)
+  const taskRequestId = useRef(0)
+  const selectedAssetId = useRef<string | null>(null)
+  const detailAssetId =
+    selectedAssetRecord?.project_id === projectId ? selectedAssetRecord.id : null
 
   const [title, setTitle] = useState('')
   const [producer, setProducer] = useState('')
@@ -34,42 +65,112 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const [confidential, setConfidential] = useState(false)
   const [sourceUrl, setSourceUrl] = useState('')
   const [mediaFile, setMediaFile] = useState<File | null>(null)
+  const [mediaFileInputKey, setMediaFileInputKey] = useState(0)
 
   const [refName, setRefName] = useState('')
   const [refFile, setRefFile] = useState<File | null>(null)
+  const [refFileInputKey, setRefFileInputKey] = useState(0)
 
-  async function refresh() {
+  const refresh = useCallback(async () => {
+    const requestId = ++listRequestId.current
     setLoading(true)
-    setError(null)
+    setInventoryError(null)
+    setInventoryErrorProjectId(projectId)
     try {
       const [mList, rList] = await Promise.all([
         listMedia(projectId),
         listReferenceAssets(projectId),
       ])
+      if (requestId !== listRequestId.current) return
       setAssets(mList)
       setReferences(rList)
-      if (mList.length > 0) {
-        setSelectedAsset((prev) => mList.find((a) => a.id === prev?.id) ?? mList[0])
-      } else {
-        setSelectedAsset(null)
-      }
+      setInventoryProjectId(projectId)
+      const nextAsset =
+        mList.find((asset) => asset.id === selectedAssetId.current) ?? mList[0] ?? null
+      selectedAssetId.current = nextAsset?.id ?? null
+      setSelectedAssetRecord(nextAsset)
+      setDetailLoading(Boolean(nextAsset))
+      setDetailError(null)
+      setSimilarityError(null)
+      setSimilarity(null)
+      setDetailRevision((revision) => revision + 1)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load media assets')
+      if (requestId === listRequestId.current) {
+        setInventoryErrorProjectId(projectId)
+        setInventoryError(err instanceof Error ? err.message : 'Failed to load project media')
+      }
     } finally {
-      setLoading(false)
+      if (requestId === listRequestId.current) setLoading(false)
+    }
+  }, [projectId])
+
+  useEffect(() => {
+    void Promise.resolve().then(refresh)
+  }, [refresh])
+
+  useEffect(() => {
+    if (!detailAssetId) return
+    const assetId = detailAssetId
+    const requestId = ++detailRequestId.current
+
+    async function loadDetails() {
+      try {
+        const detail = await getMediaAsset(assetId)
+        if (requestId === detailRequestId.current) setSelectedAssetRecord(detail)
+      } catch (err) {
+        if (requestId === detailRequestId.current) {
+          setDetailError(err instanceof Error ? err.message : 'Failed to load media details')
+        }
+      }
+
+      try {
+        const result = await getMediaSimilarity(assetId)
+        if (requestId === detailRequestId.current) setSimilarity(result)
+      } catch (err) {
+        if (requestId === detailRequestId.current) {
+          setSimilarityError(err instanceof Error ? err.message : 'Failed to load similarity indicators')
+        }
+      } finally {
+        if (requestId === detailRequestId.current) setDetailLoading(false)
+      }
+    }
+
+    void loadDetails()
+    return () => {
+      detailRequestId.current += 1
+    }
+  }, [detailAssetId, detailRevision])
+
+  async function loadTaskStatus(asset: MediaAsset) {
+    const requestId = ++taskRequestId.current
+    setTaskStatusAssetId(asset.id)
+    setTaskStatus(null)
+    setTaskStatusError(null)
+    if (!asset.task_id) return
+
+    try {
+      const result = await getTaskStatus(asset.task_id)
+      if (requestId === taskRequestId.current) setTaskStatus(result)
+    } catch (err) {
+      if (requestId === taskRequestId.current) {
+        setTaskStatusError(err instanceof Error ? err.message : 'Task status is unavailable')
+      }
     }
   }
 
-  useEffect(() => {
-    void refresh()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
-
   async function handleMediaUpload(e: FormEvent) {
     e.preventDefault()
-    setSubmitting(true)
-    setError(null)
-    setSuccess(null)
+    const validationError = validateMediaSelection(mediaFile, sourceUrl)
+    if (validationError) {
+      setMediaError(validationError)
+      setMediaSuccess(null)
+      return
+    }
+    setOperation('media')
+    setMediaError(null)
+    setMediaSuccess(null)
+    setTaskStatus(null)
+    setTaskStatusError(null)
     try {
       const fd = new FormData()
       fd.append('project_id', projectId)
@@ -83,62 +184,111 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       fd.append('modification_planned', String(modificationPlanned))
       fd.append('distribution_channels', platforms)
       fd.append('confidential', String(confidential))
-      fd.append('auto_process', 'true')
+      fd.append('auto_process', String(Boolean(mediaFile)))
       if (mediaFile) fd.append('file', mediaFile)
       if (sourceUrl.trim()) fd.append('source_url', sourceUrl.trim())
 
       const created = await uploadMedia(fd)
-      setSuccess(`Ingested and processed "${created.project_metadata.title ?? created.filename}".`)
+      const assetTitle = created.project_metadata.title ?? created.filename
+      if (mediaFile) {
+        setMediaSuccess(`Upload and analysis completed for "${assetTitle}" (asset status: ${created.status}).`)
+      } else {
+        setMediaSuccess(
+          `URL registered for "${assetTitle}". The backend stored URL metadata only; it did not download or analyze the video.`,
+        )
+      }
       setTitle('')
       setMediaFile(null)
+      setMediaFileInputKey((key) => key + 1)
       setSourceUrl('')
       await refresh()
-      setSelectedAsset(created)
+      selectedAssetId.current = created.id
+      setSelectedAssetRecord(created)
+      setDetailLoading(true)
+      setDetailError(null)
+      setSimilarityError(null)
+      setSimilarity(null)
+      setDetailRevision((revision) => revision + 1)
+      await loadTaskStatus(created)
       onChanged?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Media upload failed')
+      setMediaError(err instanceof Error ? err.message : 'Media upload failed')
     } finally {
-      setSubmitting(false)
+      setOperation(null)
     }
   }
 
   async function handleReferenceUpload(e: FormEvent) {
     e.preventDefault()
-    if (!refFile) return
-    setSubmitting(true)
-    setError(null)
-    setSuccess(null)
+    if (!refFile) {
+      setReferenceError('Choose a reference image or audio file.')
+      setReferenceSuccess(null)
+      return
+    }
+    const selectedFile = refFile
+    const validationError = validateReferenceSelection(selectedFile)
+    if (validationError) {
+      setReferenceError(validationError)
+      setReferenceSuccess(null)
+      return
+    }
+    setOperation('reference')
+    setReferenceError(null)
+    setReferenceSuccess(null)
     try {
       const fd = new FormData()
       fd.append('project_id', projectId)
-      fd.append('name', refName || refFile.name)
-      fd.append('file', refFile)
+      fd.append('name', refName.trim() || selectedFile.name)
+      fd.append('file', selectedFile)
       await uploadReferenceAsset(fd)
       setRefName('')
       setRefFile(null)
-      setSuccess('Reference asset indexed for similarity indicator checks.')
+      setRefFileInputKey((key) => key + 1)
+      setReferenceSuccess('Reference asset added. Existing media was not reprocessed.')
       await refresh()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reference upload failed')
+      setReferenceError(err instanceof Error ? err.message : 'Reference upload failed')
     } finally {
-      setSubmitting(false)
+      setOperation(null)
     }
   }
 
   async function handleReprocess(assetId: string) {
-    setSubmitting(true)
-    setError(null)
+    setOperation('processing')
+    setMediaError(null)
+    setMediaSuccess(null)
+    setTaskStatus(null)
+    setTaskStatusError(null)
     try {
       const updated = await processMedia(assetId)
-      setSelectedAsset(updated)
-      setSuccess('Media processing pipeline re-run completed.')
+      selectedAssetId.current = updated.id
+      setSelectedAssetRecord(updated)
       await refresh()
+      selectedAssetId.current = updated.id
+      setSelectedAssetRecord(updated)
+      setDetailLoading(true)
+      setDetailError(null)
+      setSimilarityError(null)
+      setSimilarity(null)
+      setDetailRevision((revision) => revision + 1)
+      await loadTaskStatus(updated)
+      setMediaSuccess(`Reprocessing completed (asset status: ${updated.status}).`)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Processing failed')
+      setMediaError(err instanceof Error ? err.message : 'Processing failed')
     } finally {
-      setSubmitting(false)
+      setOperation(null)
     }
   }
+
+  const projectAssets = inventoryProjectId === projectId ? assets : []
+  const projectReferences = inventoryProjectId === projectId ? references : []
+  const selectedAsset =
+    inventoryProjectId === projectId && selectedAssetRecord?.project_id === projectId
+      ? selectedAssetRecord
+      : null
+  const currentInventoryError =
+    inventoryErrorProjectId === projectId ? inventoryError : null
+  const inventoryLoading = loading || (inventoryProjectId !== projectId && !currentInventoryError)
 
   return (
     <div className="module-stack">
@@ -201,15 +351,16 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
               </label>
             </div>
             <label className="field">
-              <span>Media file (MP4, MOV, MKV, WebM, AVI, JPG, PNG, WEBP, MP3, WAV)</span>
+              <span>Media file (up to {MAX_MEDIA_UPLOAD_SIZE_MB} MB)</span>
               <input
+                key={mediaFileInputKey}
                 type="file"
-                accept=".mp4,.mov,.mkv,.webm,.avi,.jpg,.jpeg,.png,.webp,.mp3,.wav"
+                accept={MEDIA_FILE_EXTENSIONS.join(',')}
                 onChange={(e) => setMediaFile(e.target.files?.[0] ?? null)}
               />
             </label>
             <label className="field">
-              <span>Or public video URL</span>
+              <span>Or public HTTP(S) video URL (registered, not downloaded or analyzed)</span>
               <input
                 type="url"
                 value={sourceUrl}
@@ -244,11 +395,15 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
               </label>
             </div>
           </div>
-          {error && <p className="alert-error">{error}</p>}
-          {success && <p className="alert-success">{success}</p>}
+          {mediaError && <p className="alert-error" role="alert">{mediaError}</p>}
+          {mediaSuccess && <p className="alert-success" role="status">{mediaSuccess}</p>}
           <div className="button-row">
-            <button className="primary-button" type="submit" disabled={submitting}>
-              {submitting ? 'Processing media...' : 'Ingest & analyze media'}
+            <button className="primary-button" type="submit" disabled={operation !== null}>
+              {operation === 'media'
+                ? mediaFile
+                  ? 'Uploading and analyzing...'
+                  : 'Registering URL...'
+                : 'Upload or register media'}
             </button>
           </div>
         </form>
@@ -259,6 +414,8 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
           <p className="muted-copy">
             Upload reference images or audio tracks for perceptual hashing and fingerprint checks.
             Matches are review indicators only, never proof of ownership or infringement.
+            Adding a reference does not automatically reprocess existing media; select an asset
+            below and explicitly rerun processing to compare it.
           </p>
           <div className="form-grid">
             <label className="field">
@@ -273,24 +430,31 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
             <label className="field">
               <span>Reference image or audio</span>
               <input
+                key={refFileInputKey}
                 type="file"
                 required
-                accept=".jpg,.jpeg,.png,.webp,.mp3,.wav"
+                accept={REFERENCE_FILE_EXTENSIONS.join(',')}
                 onChange={(e) => setRefFile(e.target.files?.[0] ?? null)}
               />
             </label>
           </div>
+          {referenceError && <p className="alert-error" role="alert">{referenceError}</p>}
+          {referenceSuccess && <p className="alert-success" role="status">{referenceSuccess}</p>}
           <div className="button-row">
-            <button className="secondary-button" type="submit" disabled={submitting}>
-              Add reference asset
+            <button className="secondary-button" type="submit" disabled={operation !== null}>
+              {operation === 'reference' ? 'Adding reference...' : 'Add reference asset'}
             </button>
           </div>
-          {references.length > 0 && (
+          {projectReferences.length > 0 && (
             <ul className="compact-list">
-              {references.map((r) => (
+              {projectReferences.map((r) => (
                 <li key={r.id}>
                   <strong>{r.name}</strong> ({r.asset_type}) ·{' '}
-                  <code>{r.perceptual_hash?.slice(0, 12) ?? r.audio_fingerprint?.slice(0, 14)}</code>
+                  {r.perceptual_hash || r.audio_fingerprint ? (
+                    <code>{r.perceptual_hash?.slice(0, 12) ?? r.audio_fingerprint?.slice(0, 14)}</code>
+                  ) : (
+                    <span>fingerprint unavailable</span>
+                  )}
                 </li>
               ))}
             </ul>
@@ -301,28 +465,63 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       <div className="panel-card">
         <div className="panel-header">
           <div>
-            <p className="eyebrow">PROCESSED MEDIA INVENTORY</p>
-            <h3>Project assets ({assets.length})</h3>
+            <p className="eyebrow">PROJECT MEDIA INVENTORY</p>
+            <h3>Project assets ({projectAssets.length})</h3>
           </div>
-          {loading && <span className="badge">Loading...</span>}
+          <div className="button-row">
+            {inventoryLoading && <span className="badge">Loading...</span>}
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={inventoryLoading}
+              onClick={() => void refresh()}
+            >
+              Refresh
+            </button>
+          </div>
         </div>
 
-        {assets.length === 0 ? (
+        {currentInventoryError && (
+          <div className="alert-error" role="alert">
+            <p>{currentInventoryError}</p>
+            <button
+              type="button"
+              className="secondary-button"
+              disabled={inventoryLoading}
+              onClick={() => void refresh()}
+            >
+              Retry loading project media
+            </button>
+          </div>
+        )}
+
+        {inventoryLoading && projectAssets.length === 0 ? (
+          <p className="empty-state">Loading project media...</p>
+        ) : !currentInventoryError && projectAssets.length === 0 ? (
           <p className="empty-state">No media assets uploaded for this project yet.</p>
-        ) : (
+        ) : projectAssets.length === 0 ? null : (
           <div className="split-list">
             <div className="item-list">
-              {assets.map((a) => (
+              {projectAssets.map((a) => (
                 <button
                   type="button"
                   key={a.id}
                   className={`list-item ${selectedAsset?.id === a.id ? 'selected' : ''}`}
-                  onClick={() => setSelectedAsset(a)}
+                  onClick={() => {
+                    selectedAssetId.current = a.id
+                    setSelectedAssetRecord(a)
+                    setDetailLoading(true)
+                    setDetailError(null)
+                    setSimilarityError(null)
+                    setSimilarity(null)
+                    setDetailRevision((revision) => revision + 1)
+                  }}
                 >
-                  <strong>{a.project_metadata.title ?? a.filename}</strong>
+                  <strong>{a.project_metadata.title || a.filename}</strong>
                   <span>
-                    {a.file_type.toUpperCase()} · {a.status} ·{' '}
-                    {a.confidential ? 'Confidential' : 'Standard'}
+                    {a.file_type.toUpperCase()} · Status: {a.status}
+                    {a.confidential ? ' · Confidential' : ''}
+                    {a.source_url && !a.file_path ? ' · URL registered only' : ''}
                   </span>
                 </button>
               ))}
@@ -332,84 +531,129 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
               <div className="detail-pane">
                 <div className="panel-header">
                   <div>
-                    <h4>{selectedAsset.project_metadata.title ?? selectedAsset.filename}</h4>
-                    <p className="muted-copy">
-                      Provider: <strong>{selectedAsset.audit.provider}</strong> ({selectedAsset.audit.model})
-                      {selectedAsset.audit.degraded && (
-                        <span className="badge badge-warn">Degraded mode</span>
-                      )}
-                    </p>
+                    <h4>{selectedAsset.project_metadata.title || selectedAsset.filename}</h4>
+                    <p className="muted-copy">Asset status: <strong>{selectedAsset.status}</strong></p>
                   </div>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    disabled={submitting}
-                    onClick={() => void handleReprocess(selectedAsset.id)}
-                  >
-                    Re-run Module 2
-                  </button>
-                </div>
-
-                <p className="summary-box">
-                  {selectedAsset.content_profile.summary ?? 'Content profile generated.'}
-                </p>
-
-                <div className="kv-grid">
-                  <div>
-                    <span>Duration</span>
-                    <strong>
-                      {String(selectedAsset.technical_metadata.duration_seconds ?? 'N/A')} s
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Resolution</span>
-                    <strong>{String(selectedAsset.technical_metadata.resolution ?? 'N/A')}</strong>
-                  </div>
-                  <div>
-                    <span>Codec</span>
-                    <strong>{String(selectedAsset.technical_metadata.codec ?? 'N/A')}</strong>
-                  </div>
-                  <div>
-                    <span>Territories</span>
-                    <strong>
-                      {(selectedAsset.project_metadata.territories ?? []).join(', ') || 'None'}
-                    </strong>
+                  <div className="button-row">
+                    {detailLoading && <span className="badge">Loading details...</span>}
+                    {operation === 'processing' && <span className="badge">Processing request...</span>}
+                    {selectedAsset.file_path && (
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        disabled={operation !== null}
+                        onClick={() => void handleReprocess(selectedAsset.id)}
+                      >
+                        {operation === 'processing' ? 'Processing...' : 'Re-run Module 2'}
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <h5>Detected Elements Needing Review</h5>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Type</th>
-                        <th>Window</th>
-                        <th>Source</th>
-                        <th>Description</th>
-                        <th>Confidence</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {(selectedAsset.content_profile.detected_elements ?? []).map((el) => (
-                        <tr key={el.asset_id}>
-                          <td>
-                            <span className="badge">{el.asset_type}</span>
-                          </td>
-                          <td>{el.timestamp_range ?? '—'}</td>
-                          <td>{el.source_module}</td>
-                          <td>{el.description}</td>
-                          <td>{Math.round(el.confidence * 100)}%</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                {detailError && <p className="alert-error" role="alert">{detailError}</p>}
+                {selectedAsset.source_url && !selectedAsset.file_path && (
+                  <p className="notice-inline">
+                    This public URL is registered with its available metadata. The backend does not
+                    download or analyze the video, so media processing is unavailable for this entry.
+                  </p>
+                )}
+                {selectedAsset.content_profile?.summary && (
+                  <p className="summary-box">{selectedAsset.content_profile.summary}</p>
+                )}
+                {selectedAsset.audit?.provider && (
+                  <p className="muted-copy">
+                    Provider: <strong>{selectedAsset.audit.provider}</strong>
+                    {selectedAsset.audit.model ? ` (${selectedAsset.audit.model})` : ''}
+                    {selectedAsset.audit.degraded && (
+                      <span className="badge badge-warn">Degraded mode</span>
+                    )}
+                  </p>
+                )}
 
-                {selectedAsset.transcripts.length > 0 && (
+                {taskStatusAssetId === selectedAsset.id && taskStatus && (
+                  <p className="muted-copy" role="status">
+                    Task status: <strong>{taskStatus.status}</strong>
+                    {taskStatus.status_message ? ` — ${taskStatus.status_message}` : ''}
+                    {taskStatus.error_message ? ` — ${taskStatus.error_message}` : ''}
+                  </p>
+                )}
+                {taskStatusAssetId === selectedAsset.id && taskStatusError && (
+                  <p className="alert-error" role="alert">Task status unavailable: {taskStatusError}</p>
+                )}
+
+                {Object.entries(selectedAsset.technical_metadata ?? {}).some(([, value]) =>
+                  value !== null && value !== undefined && value !== '',
+                ) && (
+                  <>
+                    <h5>Technical Metadata</h5>
+                    <div className="kv-grid">
+                      {Object.entries(selectedAsset.technical_metadata ?? {})
+                        .filter(([, value]) => value !== null && value !== undefined && value !== '')
+                        .map(([key, value]) => (
+                          <div key={key}>
+                            <span>{key.replaceAll('_', ' ')}</span>
+                            <strong>{typeof value === 'object' ? JSON.stringify(value) : String(value)}</strong>
+                          </div>
+                        ))}
+                    </div>
+                  </>
+                )}
+
+                {selectedAsset.project_metadata?.territories?.length ? (
+                  <p className="muted-copy">
+                    Territories: {selectedAsset.project_metadata.territories.join(', ')}
+                  </p>
+                ) : null}
+                {selectedAsset.project_metadata?.producer && (
+                  <p className="muted-copy">Producer: {selectedAsset.project_metadata.producer}</p>
+                )}
+                {selectedAsset.project_metadata?.platforms?.length ? (
+                  <p className="muted-copy">
+                    Platforms: {selectedAsset.project_metadata.platforms.join(', ')}
+                  </p>
+                ) : null}
+                {selectedAsset.project_metadata?.release_date && (
+                  <p className="muted-copy">Release date: {selectedAsset.project_metadata.release_date}</p>
+                )}
+                {selectedAsset.project_metadata?.intended_use_period && (
+                  <p className="muted-copy">Intended use period: {selectedAsset.project_metadata.intended_use_period}</p>
+                )}
+
+                {(selectedAsset.content_profile?.detected_elements ?? []).length > 0 && (
+                  <>
+                    <h5>Detected Elements Needing Review</h5>
+                    <div className="table-wrap">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Type</th>
+                            <th>Window</th>
+                            <th>Source</th>
+                            <th>Description</th>
+                            <th>Confidence</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedAsset.content_profile.detected_elements?.map((el, index) => (
+                            <tr key={`${el.asset_id}-${index}`}>
+                              <td><span className="badge">{el.asset_type}</span></td>
+                              <td>{el.timestamp_range ?? '—'}</td>
+                              <td>{el.source_module}</td>
+                              <td>{el.description}</td>
+                              <td>{Math.round(el.confidence * 100)}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+
+                {(selectedAsset.transcripts ?? []).length > 0 && (
                   <>
                     <h5>Timestamped Transcript</h5>
                     <ul className="compact-list">
-                      {selectedAsset.transcripts.map((t) => (
+                      {selectedAsset.transcripts?.map((t) => (
                         <li key={t.id}>
                           <code>
                             [{t.start_seconds.toFixed(1)}s–{t.end_seconds.toFixed(1)}s]
@@ -425,19 +669,47 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                   </>
                 )}
 
-                {selectedAsset.similarity_matches.length > 0 && (
+                {(selectedAsset.scenes ?? []).length > 0 && (
+                  <>
+                    <h5>Scenes</h5>
+                    <ul className="compact-list">
+                      {selectedAsset.scenes?.map((scene) => (
+                        <li key={scene.id}>
+                          <strong>Scene {scene.scene_index + 1}</strong>{' '}
+                          <code>
+                            {scene.start_seconds.toFixed(1)}s–{scene.end_seconds.toFixed(1)}s
+                          </code>
+                          {scene.ocr_text ? ` · On-screen text: ${scene.ocr_text}` : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+
+                {similarityError && <p className="alert-error" role="alert">{similarityError}</p>}
+                {((similarity?.asset_id === selectedAsset.id
+                  ? similarity.matches
+                  : selectedAsset.similarity_matches) ?? []).length > 0 ? (
                   <div className="notice-inline">
-                    <strong>Similarity Indicators (Review Only):</strong>
+                    <strong>Similarity indicators for human review only:</strong>
+                    <p>{similarity?.asset_id === selectedAsset.id
+                      ? similarity.disclaimer
+                      : 'Similarity indicators are not proof of ownership or infringement.'}</p>
                     <ul>
-                      {selectedAsset.similarity_matches.map((m) => (
+                      {(similarity?.asset_id === selectedAsset.id
+                        ? similarity.matches
+                        : selectedAsset.similarity_matches ?? []).map((m) => (
                         <li key={m.id}>
                           Ref <code>{m.reference_asset_id.slice(0, 8)}</code> · Score{' '}
-                          <strong>{Math.round(m.score * 100)}%</strong> ({m.method}) — {m.disclaimer}
+                          <strong>{Math.round(m.score * 100)}%</strong> ({m.method})
+                          {m.timestamp_range ? ` · ${m.timestamp_range}` : ''} — {m.disclaimer}
                         </li>
                       ))}
                     </ul>
                   </div>
-                )}
+                ) : !similarityError && !detailLoading ? (
+                  <p className="muted-copy">No similarity indicators are available for this asset.</p>
+                ) : null}
               </div>
             )}
           </div>

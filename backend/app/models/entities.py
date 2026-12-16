@@ -261,6 +261,11 @@ class Contract(Base):
     page_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     confidential: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
+    kb_sync_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending_review", server_default="pending_review"
+    )
+    kb_sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    kb_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     provider: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
     model: Mapped[str] = mapped_column(String(128), nullable=False, default="pymupdf")
     host: Mapped[str] = mapped_column(String(128), nullable=False, default="localhost")
@@ -596,6 +601,9 @@ class KBChunk(Base):
     source_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     content_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     document_type: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    confidential: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="true"
+    )
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     text: Mapped[str] = mapped_column(Text, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column(
@@ -754,4 +762,5 @@ class AuditLog(Base):
 
 
 Index("ix_kb_chunks_project_source", KBChunk.project_id, KBChunk.source_type)
+Index("ix_kb_chunks_project_confidential", KBChunk.project_id, KBChunk.confidential)
 Index("ix_conflict_records_result_status", ConflictRecord.result_id, ConflictRecord.review_status)

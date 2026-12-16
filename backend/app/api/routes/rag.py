@@ -6,17 +6,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.insight_rag import InsightRecommendationAgent
 from app.api.dependencies import get_app_settings, get_llm_gateway
 from app.core.config import Settings
+from app.core.exceptions import ServiceUnavailableAppError, ValidationAppError
 from app.core.gateway.router import LLMGateway
 from app.core.security import get_current_user, record_audit_log, verify_project_access
 from app.db.session import get_db_session
-from app.models.entities import AIAgentLog, AITask, KBChunk, Recommendation, User
-from app.rag.indexer import KnowledgeBaseIndexer
+from app.models.entities import AIAgentLog, AITask, Contract, KBChunk, Recommendation, User
+from app.rag.indexer import KBIndexingError, KnowledgeBaseIndexer
 from app.rag.retriever import HybridRetriever
 from app.schemas.audience_rag_reports import KBIndexRequest, RagChatRequest, RagChatResponse
 
@@ -35,16 +36,23 @@ async def index_kb_source(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict[str, Any]:
     await verify_project_access(payload.project_id, current_user, session)
-    chunks = await KnowledgeBaseIndexer(gateway).index_source(
-        session,
-        project_id=payload.project_id,
-        source_type=payload.source_type,
-        source_id=payload.source_id,
-        content_id=payload.content_id,
-        document_type=payload.document_type,
-        text=payload.text,
-        confidential=payload.confidential,
-    )
+    if payload.source_type == "contract_clause":
+        raise ValidationAppError(
+            "Contract clauses are indexed only from human-reviewed contract records."
+        )
+    try:
+        chunks = await KnowledgeBaseIndexer(gateway).index_source(
+            session,
+            project_id=payload.project_id,
+            source_type=payload.source_type,
+            source_id=payload.source_id,
+            content_id=payload.content_id,
+            document_type=payload.document_type,
+            text=payload.text,
+            confidential=payload.confidential,
+        )
+    except KBIndexingError as exc:
+        raise ServiceUnavailableAppError(str(exc)) from exc
     await session.commit()
     return {
         "indexed_chunks": len(chunks),
@@ -63,8 +71,23 @@ async def list_kb_chunks(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> list[dict[str, Any]]:
-    await verify_project_access(project_id, current_user, session)
+    project = await verify_project_access(project_id, current_user, session)
+    allow_confidential = current_user.role == "admin" or project.owner_id == current_user.id
     stmt = select(KBChunk).where(KBChunk.project_id == project_id)
+    if not allow_confidential:
+        stmt = stmt.where(KBChunk.confidential.is_(False))
+    stmt = stmt.where(
+        or_(
+            KBChunk.source_type != "contract_clause",
+            exists(
+                select(Contract.id).where(
+                    Contract.id == KBChunk.source_id,
+                    Contract.project_id == KBChunk.project_id,
+                    Contract.kb_sync_status == "synced",
+                )
+            ),
+        )
+    )
     if source_type:
         stmt = stmt.where(KBChunk.source_type == source_type)
     rows = (
@@ -77,6 +100,14 @@ async def list_kb_chunks(
             "source_id": r.source_id,
             "content_id": r.content_id,
             "document_type": r.document_type,
+            "confidential": r.confidential,
+            "metadata_json": r.metadata_json,
+            "source_title": r.metadata_json.get("contract_title"),
+            "source_filename": r.metadata_json.get("contract_filename"),
+            "clause_id": r.metadata_json.get("clause_id"),
+            "page_number": r.metadata_json.get("page_number"),
+            "text_span": r.metadata_json.get("text_span"),
+            "review_status": r.metadata_json.get("review_status"),
             "chunk_index": r.chunk_index,
             "text": r.text,
             "embedding_model": r.embedding_model,
@@ -138,7 +169,8 @@ async def ai_rag_chat(
     gateway: LLMGateway = Depends(get_llm_gateway),
     session: AsyncSession = Depends(get_db_session),
 ) -> RagChatResponse:
-    await verify_project_access(payload.project_id, current_user, session)
+    project = await verify_project_access(payload.project_id, current_user, session)
+    allow_confidential = current_user.role == "admin" or project.owner_id == current_user.id
 
     task = AITask(
         project_id=payload.project_id,
@@ -162,15 +194,18 @@ async def ai_rag_chat(
         content_id=payload.content_id,
         document_type=payload.document_type,
         confidential=payload.confidential,
+        allow_confidential=allow_confidential,
     )
 
+    contains_confidential_evidence = any(chunk.confidential for chunk in chunks)
+    generation_confidential = payload.confidential or contains_confidential_evidence
     agent = InsightRecommendationAgent(gateway=gateway, settings=settings)
     state = await agent.run(
         task_id=task.id,
         project_id=payload.project_id,
         query=payload.query,
         chunks=chunks,
-        confidential=payload.confidential,
+        confidential=generation_confidential,
     )
 
     recs = list(state.get("recommendations", []))
@@ -236,5 +271,6 @@ async def ai_rag_chat(
             "host": state.get("host", "localhost"),
             "degraded": state.get("degraded", False),
             "fallback_events": state.get("fallback_events", []),
+            "confidential_evidence_used": contains_confidential_evidence,
         },
     )

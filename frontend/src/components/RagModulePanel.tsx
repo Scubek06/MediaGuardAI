@@ -1,37 +1,54 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   askRagChat,
+  listContracts,
   listKbChunks,
+  retryContractKbSync,
+  type ContractRecord,
   type KBChunkItem,
   type RagChatResult,
 } from '../lib/api'
 
 interface RagModulePanelProps {
   projectId: string
+  userRole?: string
 }
 
-export function RagModulePanel({ projectId }: RagModulePanelProps) {
+export function RagModulePanel({ projectId, userRole }: RagModulePanelProps) {
+  const canRetryContractSync = userRole === 'admin' || userRole === 'rights_officer'
   const [query, setQuery] = useState('')
   const [sourceFilter, setSourceFilter] = useState('')
   const [confidential, setConfidential] = useState(false)
   const [chatResult, setChatResult] = useState<RagChatResult | null>(null)
   const [chunks, setChunks] = useState<KBChunkItem[]>([])
+  const [contracts, setContracts] = useState<ContractRecord[]>([])
   const [loading, setLoading] = useState(false)
+  const [chunksLoading, setChunksLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [chunksError, setChunksError] = useState<string | null>(null)
+  const [syncMessage, setSyncMessage] = useState<string | null>(null)
+  const [retryingContractId, setRetryingContractId] = useState<string | null>(null)
 
-  async function refreshChunks() {
+  const refreshChunks = useCallback(async () => {
+    setChunksLoading(true)
+    setChunksError(null)
     try {
-      const rows = await listKbChunks(projectId)
+      const [rows, contractRows] = await Promise.all([
+        listKbChunks(projectId),
+        listContracts(projectId),
+      ])
       setChunks(rows)
-    } catch {
-      // ignore initial load error
+      setContracts(contractRows)
+    } catch (err) {
+      setChunksError(err instanceof Error ? err.message : 'Failed to load Knowledge Base inventory')
+    } finally {
+      setChunksLoading(false)
     }
-  }
+  }, [projectId])
 
   useEffect(() => {
-    void refreshChunks()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId])
+    void Promise.resolve().then(refreshChunks)
+  }, [refreshChunks])
 
   async function handleAsk(e: FormEvent) {
     e.preventDefault()
@@ -51,6 +68,25 @@ export function RagModulePanel({ projectId }: RagModulePanelProps) {
       setError(err instanceof Error ? err.message : 'RAG query failed')
     } finally {
       setLoading(false)
+    }
+  }
+
+  async function handleRetrySync(contractId: string) {
+    setRetryingContractId(contractId)
+    setChunksError(null)
+    setSyncMessage(null)
+    try {
+      const contract = await retryContractKbSync(contractId)
+      setSyncMessage(
+        contract.kb_sync_status === 'synced'
+          ? `Knowledge Base synchronization completed for "${contract.title}".`
+          : `Synchronization status for "${contract.title}": ${contract.kb_sync_status}.`,
+      )
+      await refreshChunks()
+    } catch (err) {
+      setChunksError(err instanceof Error ? err.message : 'Knowledge Base synchronization retry failed')
+    } finally {
+      setRetryingContractId(null)
     }
   }
 
@@ -125,6 +161,14 @@ export function RagModulePanel({ projectId }: RagModulePanelProps) {
                     <li key={src.chunk_id}>
                       <span className="badge">{src.source_type}</span>{' '}
                       <code>{src.chunk_id.slice(0, 8)}</code> · score {src.score.toFixed(2)} —{' '}
+                      {src.source_type === 'contract_clause' && (
+                        <>
+                          {String(src.metadata_json.contract_title ?? 'Contract')} · p.
+                          {String(src.metadata_json.page_number ?? '?')} · review:{' '}
+                          {String(src.metadata_json.review_status ?? 'unknown')} —{' '}
+                        </>
+                      )}
+                      {src.confidential && <span className="badge badge-warn">Confidential</span>}{' '}
                       {src.text}
                     </li>
                   ))}
@@ -141,39 +185,124 @@ export function RagModulePanel({ projectId }: RagModulePanelProps) {
             <p className="eyebrow">VECTOR INDEX INVENTORY</p>
             <h3>Indexed KB chunks ({chunks.length})</h3>
           </div>
-          <button type="button" className="secondary-button" onClick={() => void refreshChunks()}>
-            Refresh index
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={chunksLoading}
+            onClick={() => void refreshChunks()}
+          >
+            {chunksLoading ? 'Refreshing...' : 'Refresh index'}
           </button>
         </div>
-        {chunks.length === 0 ? (
-          <p className="empty-state">
-            No knowledge chunks indexed yet. Analyze media, contracts, or audience data to index automatically.
-          </p>
+        {chunksError && <p className="alert-error">{chunksError}</p>}
+        {syncMessage && <p className="alert-success">{syncMessage}</p>}
+
+        <h4>Contract evidence</h4>
+        {chunksLoading && contracts.length === 0 ? (
+          <p className="muted-copy">Loading contract inventory...</p>
+        ) : contracts.length === 0 ? (
+          <p className="empty-state">No contracts are available for this project.</p>
         ) : (
           <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Source Type</th>
-                  <th>Model</th>
-                  <th>Host</th>
-                  <th>Chunk Text</th>
+                  <th>Contract</th>
+                  <th>Review status</th>
+                  <th>Knowledge Base status</th>
+                  <th>Action</th>
                 </tr>
               </thead>
               <tbody>
-                {chunks.slice(0, 15).map((ch) => (
-                  <tr key={ch.id}>
+                {contracts.map((contract) => (
+                  <tr key={contract.id}>
                     <td>
-                      <span className="badge">{ch.source_type}</span>
+                      <strong>{contract.title}</strong>
+                      <div className="muted-copy">{contract.filename}</div>
                     </td>
-                    <td>{ch.embedding_model}</td>
-                    <td>{ch.embedding_host}</td>
-                    <td className="span-cell">{ch.text}</td>
+                    <td>
+                      {contract.status} ·{' '}
+                      {contract.clauses.filter((clause) =>
+                        ['confirmed', 'corrected'].includes(clause.review_status),
+                      ).length}{' '}
+                      approved clause(s)
+                    </td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          contract.kb_sync_status === 'synced' ? 'badge-sage' : 'badge-warn'
+                        }`}
+                      >
+                        {contract.kb_sync_status}
+                      </span>
+                      {contract.kb_sync_error && (
+                        <div className="alert-error">{contract.kb_sync_error}</div>
+                      )}
+                    </td>
+                    <td>
+                      {contract.kb_sync_status === 'failed' && canRetryContractSync && (
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={retryingContractId !== null}
+                          onClick={() => void handleRetrySync(contract.id)}
+                        >
+                          {retryingContractId === contract.id ? 'Retrying...' : 'Retry sync'}
+                        </button>
+                      )}
+                      {contract.kb_sync_status === 'failed' && !canRetryContractSync && (
+                        <span className="muted-copy">Retry requires a rights officer or admin.</span>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+        )}
+        {chunksLoading && chunks.length === 0 ? (
+          <p className="muted-copy">Loading indexed evidence...</p>
+        ) : chunks.length === 0 ? (
+          <p className="empty-state">
+            No searchable chunks are currently indexed. Unreviewed contract clauses are not indexed as authoritative evidence.
+          </p>
+        ) : (
+          <>
+            <h4>Indexed project evidence ({chunks.length})</h4>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Source &amp; reference</th>
+                    <th>Embedding</th>
+                    <th>Chunk text</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {chunks.slice(0, 15).map((ch) => (
+                    <tr key={ch.id}>
+                      <td>
+                        <span className="badge">{ch.source_type}</span>
+                        {ch.source_title && <div>{ch.source_title}</div>}
+                        {ch.source_filename && <div className="muted-copy">{ch.source_filename}</div>}
+                        {ch.page_number !== null && <div>Page {ch.page_number}</div>}
+                        {ch.clause_id && (
+                          <div className="muted-copy">Clause {ch.clause_id.slice(0, 8)}</div>
+                        )}
+                        {ch.review_status && <div>Review: {ch.review_status}</div>}
+                        {ch.confidential && <span className="badge badge-warn">Confidential</span>}
+                      </td>
+                      <td>
+                        {ch.embedding_model}
+                        <div className="muted-copy">{ch.embedding_host}</div>
+                      </td>
+                      <td className="span-cell">{ch.text}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </div>
     </div>

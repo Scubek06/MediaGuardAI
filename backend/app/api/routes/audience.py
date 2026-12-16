@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import uuid
 from datetime import UTC, datetime
@@ -34,10 +35,11 @@ from app.models.entities import (
     PublishedContent,
     User,
 )
-from app.rag.indexer import KnowledgeBaseIndexer
+from app.rag.indexer import KBIndexingError, KnowledgeBaseIndexer
 from app.schemas.audience_rag_reports import AudienceInsightResponse
 
 router = APIRouter(tags=["Module 4: Audience Intelligence"])
+logger = logging.getLogger(__name__)
 
 _YOUTUBE_ID_RE = re.compile(
     r"(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})"
@@ -315,8 +317,8 @@ async def analyze_audience(
             text=kb_text,
             confidential=False,
         )
-    except Exception:
-        pass
+    except KBIndexingError as exc:
+        logger.error("Knowledge Base indexing failed for audience insight %s: %s", insight.id, exc)
 
     task.status = "completed"
     task.progress = 100

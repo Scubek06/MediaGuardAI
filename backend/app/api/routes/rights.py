@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -14,7 +15,7 @@ from app.agents.rights_doc import RightsDocumentAnalysisAgent
 from app.agents.rights_verify import RightsVerificationAgent
 from app.api.dependencies import get_app_settings, get_llm_gateway
 from app.core.config import Settings
-from app.core.exceptions import NotFoundError, ValidationAppError
+from app.core.exceptions import NotFoundError, ServiceUnavailableAppError, ValidationAppError
 from app.core.gateway.router import LLMGateway
 from app.core.security import (
     get_current_user,
@@ -37,7 +38,7 @@ from app.models.entities import (
     VerificationRequest,
     VerificationResult,
 )
-from app.rag.indexer import KnowledgeBaseIndexer
+from app.rag.indexer import IndexDocument, KBIndexingError, KnowledgeBaseIndexer
 from app.schemas.contracts import OverallVerificationStatus
 from app.schemas.rights import (
     ContractConfirmRequest,
@@ -49,6 +50,7 @@ from app.schemas.rights import (
 from app.utils.validation import CONTRACT_EXTENSIONS, validate_and_save_upload
 
 router = APIRouter(tags=["Module 3: Rights & Contracts"])
+logger = logging.getLogger(__name__)
 
 
 def _serialize_clause(c: ContractClause) -> dict[str, Any]:
@@ -93,6 +95,17 @@ async def _serialize_contract(session: AsyncSession, contract: Contract) -> Cont
         .scalars()
         .all()
     )
+    parties = (
+        (
+            await session.execute(
+                select(ContractParty)
+                .where(ContractParty.contract_id == contract.id)
+                .order_by(ContractParty.party_name.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
     return ContractResponse(
         id=contract.id,
         project_id=contract.project_id,
@@ -103,6 +116,13 @@ async def _serialize_contract(session: AsyncSession, contract: Contract) -> Cont
         page_count=contract.page_count,
         confidential=contract.confidential,
         status=contract.status,
+        parties=[
+            {"party_name": party.party_name, "party_role": party.party_role}
+            for party in parties
+        ],
+        kb_sync_status=contract.kb_sync_status,
+        kb_sync_error=contract.kb_sync_error,
+        kb_synced_at=contract.kb_synced_at,
         extracted_text_preview=(contract.extracted_text or "")[:1200],
         clauses=[_serialize_clause(c) for c in clauses],
         audit={
@@ -113,6 +133,116 @@ async def _serialize_contract(session: AsyncSession, contract: Contract) -> Cont
         },
         created_at=contract.created_at,
     )
+
+
+def _reviewed_clause_terms(clause: ContractClause) -> dict[str, Any]:
+    return {
+        "clause_type": clause.clause_type,
+        "parties": clause.parties,
+        "owner": clause.owner,
+        "licence_type": clause.licence_type,
+        "territory": clause.territory,
+        "duration": clause.duration,
+        "start_date": clause.start_date.isoformat() if clause.start_date else None,
+        "end_date": clause.end_date.isoformat() if clause.end_date else None,
+        "exclusivity": clause.exclusivity,
+        "permitted_media": clause.permitted_media,
+        "commercial_rights": clause.commercial_rights,
+        "modification_rights": clause.modification_rights,
+        "attribution": clause.attribution,
+        "restrictions": clause.restrictions,
+        "renewal_termination": clause.renewal_termination,
+    }
+
+
+def _reviewed_clause_text(clause: ContractClause, terms: dict[str, Any]) -> str:
+    labels = {
+        "clause_type": "Clause type",
+        "parties": "Parties",
+        "owner": "Rights owner",
+        "licence_type": "Licence type",
+        "territory": "Territory",
+        "duration": "Duration",
+        "start_date": "Start date",
+        "end_date": "End date",
+        "exclusivity": "Exclusivity",
+        "permitted_media": "Permitted media",
+        "commercial_rights": "Commercial rights",
+        "modification_rights": "Modification rights",
+        "attribution": "Attribution",
+        "restrictions": "Restrictions",
+        "renewal_termination": "Renewal / termination",
+    }
+    lines = ["Human-reviewed contract evidence:"]
+    for key, label in labels.items():
+        value = terms[key]
+        if value is None or value == [] or value == "":
+            continue
+        if key in ("commercial_rights", "modification_rights"):
+            value = "allowed" if value else "not allowed"
+        elif isinstance(value, list):
+            value = ", ".join(str(item) for item in value)
+        lines.append(f"{label}: {value}")
+    lines.append(f"Source span (page {clause.page_number}): {clause.span}")
+    return "\n".join(lines)
+
+
+async def _synchronize_approved_contract_clauses(
+    session: AsyncSession,
+    contract: Contract,
+    clauses: list[ContractClause],
+    gateway: LLMGateway,
+) -> KBIndexingError | None:
+    approved = [
+        clause
+        for clause in clauses
+        if clause.review_status in ("confirmed", "corrected") and clause.span.strip()
+    ]
+    documents = [
+        IndexDocument(
+            text=_reviewed_clause_text(clause, _reviewed_clause_terms(clause)),
+            metadata_json={
+                "contract_id": contract.id,
+                "contract_title": contract.title,
+                "contract_filename": contract.filename,
+                "clause_id": clause.id,
+                "clause_type": clause.clause_type,
+                "page_number": clause.page_number,
+                "text_span": clause.span,
+                "review_status": clause.review_status,
+                "reviewed_terms": _reviewed_clause_terms(clause),
+            },
+        )
+        for clause in sorted(approved, key=lambda row: (row.page_number, row.id))
+    ]
+
+    contract.kb_sync_status = "syncing"
+    contract.kb_sync_error = None
+    await session.flush()
+    try:
+        await KnowledgeBaseIndexer(gateway).replace_source_chunks(
+            session,
+            project_id=contract.project_id,
+            source_type="contract_clause",
+            source_id=contract.id,
+            document_type=contract.document_type,
+            documents=documents,
+            confidential=contract.confidential,
+        )
+    except KBIndexingError as exc:
+        contract.kb_sync_status = "failed"
+        contract.kb_sync_error = str(exc)
+        contract.kb_synced_at = None
+        return exc
+
+    if approved:
+        contract.kb_sync_status = "synced"
+        contract.kb_synced_at = datetime.now(UTC)
+    else:
+        contract.kb_sync_status = "pending_review"
+        contract.kb_synced_at = None
+    contract.kb_sync_error = None
+    return None
 
 
 @router.post(
@@ -148,6 +278,7 @@ async def upload_contract(
         checksum_sha256=saved.checksum_sha256,
         confidential=confidential,
         status="uploaded",
+        kb_sync_status="not_synced",
     )
     session.add(contract)
     await session.flush()
@@ -258,6 +389,9 @@ async def analyze_contract(
     contract.host = str(state.get("host", "localhost"))
     contract.degraded = bool(state.get("degraded", False))
     contract.status = "extracted_pending_review"
+    contract.kb_sync_status = "pending_review"
+    contract.kb_sync_error = None
+    contract.kb_synced_at = None
 
     for old_c in (
         await session.execute(
@@ -357,23 +491,15 @@ async def analyze_contract(
         )
     )
 
-    try:
-        kb_summary = "\n".join(
-            f"[Page {cl.get('source_page', 1)} | {cl.get('clause_type')}] {cl.get('text_span', '')}"
-            for cl in clause_records
-        )
-        if kb_summary.strip():
-            await KnowledgeBaseIndexer(gateway).index_source(
-                session,
-                project_id=contract.project_id,
-                source_type="contract_clause",
-                source_id=contract.id,
-                document_type=contract.document_type,
-                text=kb_summary,
-                confidential=contract.confidential,
-            )
-    except Exception:
-        pass
+    await KnowledgeBaseIndexer(gateway).replace_source_chunks(
+        session,
+        project_id=contract.project_id,
+        source_type="contract_clause",
+        source_id=contract.id,
+        document_type=contract.document_type,
+        documents=[],
+        confidential=contract.confidential,
+    )
 
     await session.commit()
     await session.refresh(contract)
@@ -390,6 +516,7 @@ async def confirm_contract(
     payload: ContractConfirmRequest,
     request: Request,
     current_user: User = Depends(require_roles("rights_officer")),
+    gateway: LLMGateway = Depends(get_llm_gateway),
     session: AsyncSession = Depends(get_db_session),
 ) -> ContractResponse:
     contract = (
@@ -414,27 +541,25 @@ async def confirm_contract(
         target = by_id.get(patch.clause_id)
         if target is None:
             raise ValidationAppError(f"Clause '{patch.clause_id}' does not belong to contract.")
-        if patch.clause_type is not None:
-            target.clause_type = patch.clause_type
-        if patch.territory is not None:
-            target.territory = patch.territory
-        if patch.start_date is not None:
-            target.start_date = patch.start_date
-        if patch.end_date is not None:
-            target.end_date = patch.end_date
-        if patch.exclusivity is not None:
-            target.exclusivity = patch.exclusivity
-        if patch.permitted_media is not None:
-            target.permitted_media = patch.permitted_media
-        if patch.commercial_rights is not None:
-            target.commercial_rights = patch.commercial_rights
-        if patch.modification_rights is not None:
-            target.modification_rights = patch.modification_rights
-        if patch.restrictions is not None:
-            target.restrictions = patch.restrictions
-        if patch.text_span is not None:
-            target.span = patch.text_span
-            target.clause_text = patch.text_span
+        values = patch.model_dump(exclude_unset=True)
+        values.pop("clause_id", None)
+        values.pop("review_status", None)
+        for field_name, value in values.items():
+            if field_name == "clause_type":
+                if not value:
+                    raise ValidationAppError("Clause type cannot be empty.")
+                target.clause_type = value
+            elif field_name == "text_span":
+                if not value or not value.strip():
+                    raise ValidationAppError("Clause source span cannot be empty.")
+                target.span = value
+                target.clause_text = value
+            elif field_name == "parties":
+                target.parties = value or []
+            elif field_name == "permitted_media":
+                target.permitted_media = value or []
+            else:
+                setattr(target, field_name, value)
         target.review_status = patch.review_status
 
     if payload.confirm_all_remaining:
@@ -443,6 +568,30 @@ async def confirm_contract(
                 cl.review_status = "confirmed"
 
     contract.status = "confirmed"
+    for party in (
+        await session.execute(
+            select(ContractParty).where(ContractParty.contract_id == contract.id)
+        )
+    ).scalars():
+        await session.delete(party)
+    party_names = sorted(
+        {
+            name.strip()
+            for clause in clauses
+            for name in clause.parties
+            if name.strip()
+        }
+    )
+    session.add_all(
+        ContractParty(contract_id=contract.id, party_name=name, party_role="party")
+        for name in party_names
+    )
+    sync_error = await _synchronize_approved_contract_clauses(
+        session,
+        contract,
+        clauses,
+        gateway,
+    )
     await record_audit_log(
         session,
         action="contract.confirmed",
@@ -450,11 +599,89 @@ async def confirm_contract(
         resource_id=contract.id,
         user_id=current_user.id,
         project_id=contract.project_id,
-        details={"clauses_confirmed": len(clauses)},
+        details={
+            "clauses_confirmed": sum(
+                clause.review_status in ("confirmed", "corrected") for clause in clauses
+            ),
+            "kb_sync_status": contract.kb_sync_status,
+        },
         request=request,
     )
     await session.commit()
     await session.refresh(contract)
+    if sync_error is not None:
+        logger.error(
+            "Contract Knowledge Base synchronization failed for %s: %s",
+            contract.id,
+            sync_error,
+        )
+    return await _serialize_contract(session, contract)
+
+
+@router.post(
+    "/contracts/{contract_id}/kb-sync",
+    response_model=ContractResponse,
+    summary="Retry synchronization of confirmed contract clauses into the project KB",
+)
+async def retry_contract_kb_sync(
+    contract_id: str,
+    request: Request,
+    current_user: User = Depends(require_roles("rights_officer")),
+    gateway: LLMGateway = Depends(get_llm_gateway),
+    session: AsyncSession = Depends(get_db_session),
+) -> ContractResponse:
+    contract = (
+        await session.execute(select(Contract).where(Contract.id == contract_id))
+    ).scalar_one_or_none()
+    if contract is None:
+        raise NotFoundError(f"Contract '{contract_id}' not found.")
+    await verify_project_access(contract.project_id, current_user, session)
+    clauses = (
+        (
+            await session.execute(
+                select(ContractClause).where(ContractClause.contract_id == contract.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not any(
+        clause.review_status in ("confirmed", "corrected") and clause.span.strip()
+        for clause in clauses
+    ):
+        raise ValidationAppError(
+            "Review and confirm at least one extracted clause before syncing the Knowledge Base."
+        )
+
+    sync_error = await _synchronize_approved_contract_clauses(
+        session,
+        contract,
+        clauses,
+        gateway,
+    )
+    await record_audit_log(
+        session,
+        action="contract.kb_sync_retried",
+        resource_type="contract",
+        resource_id=contract.id,
+        user_id=current_user.id,
+        project_id=contract.project_id,
+        details={"kb_sync_status": contract.kb_sync_status},
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(contract)
+    if sync_error is not None:
+        logger.error(
+            "Contract Knowledge Base retry failed for %s: %s",
+            contract.id,
+            sync_error,
+        )
+        raise ServiceUnavailableAppError(
+            "Contract review is saved, but Knowledge Base synchronization failed. "
+            "Retry the synchronization after resolving the indexing issue.",
+            details={"contract_id": contract.id, "kb_sync_status": "failed"},
+        )
     return await _serialize_contract(session, contract)
 
 

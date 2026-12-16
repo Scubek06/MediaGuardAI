@@ -1,5 +1,9 @@
 # React + TypeScript + Vite
 
+Media upload validation uses `VITE_MAX_UPLOAD_SIZE_MB` when configured and defaults
+to 500 MB. Keep this value aligned with the backend `MAX_UPLOAD_SIZE_MB` setting;
+the backend remains authoritative for upload validation.
+
 This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
 
 Currently, two official plugins are available:

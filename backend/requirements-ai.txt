@@ -1,0 +1,10 @@
+-r requirements.txt
+opencv-python>=4.12,<5
+scenedetect>=0.7,<1
+faster-whisper>=1.1,<2
+PyMuPDF>=1.24,<2
+pypdf>=5,<7
+pytesseract>=0.3.13,<1
+langdetect==1.0.9
+langgraph-checkpoint-sqlite>=3.1,<4
+langgraph-checkpoint-postgres>=3,<4

@@ -7,11 +7,11 @@ from datetime import datetime
 from typing import Any
 
 from ai_engine.embeddings.bge_m3 import PINNED_EMBEDDING_MODEL, cosine_similarity
-from sqlalchemy import select
+from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway.router import LLMGateway
-from app.models.entities import KBChunk
+from app.models.entities import Contract, KBChunk
 
 
 @dataclass
@@ -28,6 +28,7 @@ class RetrievedChunk:
     embedding_model: str
     embedding_host: str
     metadata_json: dict[str, Any]
+    confidential: bool
 
 
 class HybridRetriever:
@@ -49,6 +50,7 @@ class HybridRetriever:
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         confidential: bool = False,
+        allow_confidential: bool = False,
     ) -> tuple[list[RetrievedChunk], dict[str, Any]]:
         """Embed query using pinned BGE-M3 and perform filtered vector retrieval."""
         emb_res = await self.gateway.embed(texts=[query], confidential=confidential)
@@ -57,7 +59,19 @@ class HybridRetriever:
         stmt = select(KBChunk).where(
             KBChunk.project_id == project_id,
             KBChunk.embedding_model == PINNED_EMBEDDING_MODEL,
+            or_(
+                KBChunk.source_type != "contract_clause",
+                exists(
+                    select(Contract.id).where(
+                        Contract.id == KBChunk.source_id,
+                        Contract.project_id == KBChunk.project_id,
+                        Contract.kb_sync_status == "synced",
+                    )
+                ),
+            ),
         )
+        if not allow_confidential:
+            stmt = stmt.where(KBChunk.confidential.is_(False))
         if source_type:
             stmt = stmt.where(KBChunk.source_type == source_type)
         if content_id:
@@ -91,6 +105,7 @@ class HybridRetriever:
                         embedding_model=chunk.embedding_model,
                         embedding_host=chunk.embedding_host,
                         metadata_json=chunk.metadata_json,
+                        confidential=chunk.confidential,
                     )
                 )
         else:
@@ -109,6 +124,7 @@ class HybridRetriever:
                         embedding_model=chunk.embedding_model,
                         embedding_host=chunk.embedding_host,
                         metadata_json=chunk.metadata_json,
+                        confidential=chunk.confidential,
                     )
                 )
             scored.sort(key=lambda item: item.score, reverse=True)

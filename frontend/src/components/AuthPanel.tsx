@@ -1,38 +1,48 @@
 import { useState, type FormEvent } from 'react'
-import { loginUser, registerUser, type UserProfile, type UserRole } from '../lib/api'
+import { loginUser, registerUser, type UserProfile } from '../lib/api'
 
 interface AuthPanelProps {
   user: UserProfile | null
   onAuthenticated: (user: UserProfile) => void
   onLogout: () => void
   onClose?: () => void
+  initialMode?: 'login' | 'register'
+  onModeChange?: (mode: 'login' | 'register') => void
 }
 
-const ROLES: Array<{ value: UserRole; label: string }> = [
-  { value: 'producer', label: 'Content Producer / Editor' },
-  { value: 'rights_officer', label: 'Rights / Clearance Officer' },
-  { value: 'audience_analyst', label: 'Audience / Social Analyst' },
-  { value: 'admin', label: 'Administrator (initial bootstrap)' },
-]
-
-export function AuthPanel({ user, onAuthenticated, onLogout, onClose }: AuthPanelProps) {
-  const [mode, setMode] = useState<'login' | 'register'>('login')
+export function AuthPanel({
+  user,
+  onAuthenticated,
+  onLogout,
+  onClose,
+  initialMode = 'login',
+  onModeChange,
+}: AuthPanelProps) {
+  const [mode, setMode] = useState<'login' | 'register'>(initialMode)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [fullName, setFullName] = useState('')
-  const [role, setRole] = useState<UserRole>('producer')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault()
     setError(null)
+    if (mode === 'register' && fullName.trim().length < 2) {
+      setError('Full name must contain at least 2 non-space characters.')
+      return
+    }
     setLoading(true)
     try {
       const res =
         mode === 'login'
-          ? await loginUser({ email, password })
-          : await registerUser({ email, password, full_name: fullName, role })
+          ? await loginUser({ email: email.trim(), password })
+          : await registerUser({
+              email: email.trim(),
+              password,
+              full_name: fullName.trim(),
+              role: 'producer',
+            })
       onAuthenticated(res.user)
       onClose?.()
     } catch (err) {
@@ -81,14 +91,20 @@ export function AuthPanel({ user, onAuthenticated, onLogout, onClose }: AuthPane
           <button
             type="button"
             className={mode === 'login' ? 'active' : ''}
-            onClick={() => setMode('login')}
+            onClick={() => {
+              setMode('login')
+              onModeChange?.('login')
+            }}
           >
             Sign in
           </button>
           <button
             type="button"
             className={mode === 'register' ? 'active' : ''}
-            onClick={() => setMode('register')}
+            onClick={() => {
+              setMode('register')
+              onModeChange?.('register')
+            }}
           >
             Register
           </button>
@@ -103,6 +119,7 @@ export function AuthPanel({ user, onAuthenticated, onLogout, onClose }: AuthPane
               type="text"
               required
               minLength={2}
+              maxLength={255}
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
               placeholder="Dr. Raghu Nangunuri"
@@ -115,6 +132,7 @@ export function AuthPanel({ user, onAuthenticated, onLogout, onClose }: AuthPane
           <input
             type="email"
             required
+            maxLength={254}
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="officer@mediaguard.ai"
@@ -126,27 +144,15 @@ export function AuthPanel({ user, onAuthenticated, onLogout, onClose }: AuthPane
           <input
             type="password"
             required
-            minLength={8}
+            minLength={mode === 'register' ? 8 : 1}
+            maxLength={128}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Minimum 8 characters"
           />
         </label>
 
-        {mode === 'register' && (
-          <label className="field">
-            <span>Role</span>
-            <select value={role} onChange={(e) => setRole(e.target.value as UserRole)}>
-              {ROLES.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
-        {error && <p className="alert-error">{error}</p>}
+        {error && <p className="alert-error" id="auth-error" role="alert">{error}</p>}
 
         <div className="button-row">
           <button className="primary-button" type="submit" disabled={loading}>

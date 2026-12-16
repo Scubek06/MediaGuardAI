@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
+import math
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from ai_engine.embeddings.bge_m3 import PINNED_EMBEDDING_MODEL
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway.router import LLMGateway
 from app.models.entities import KBChunk
+
+
+class KBIndexingError(RuntimeError):
+    """Actionable indexing failure; the prior source index remains unchanged."""
+
+
+@dataclass(frozen=True)
+class IndexDocument:
+    """One text unit and its source-specific citation metadata."""
+
+    text: str
+    metadata_json: dict[str, Any] = field(default_factory=dict)
 
 
 class KnowledgeBaseIndexer:
@@ -49,57 +64,133 @@ class KnowledgeBaseIndexer:
         metadata_json: dict[str, Any] | None = None,
         confidential: bool = False,
     ) -> list[KBChunk]:
-        """Embed text chunks with pinned BGE-M3 and replace prior chunks for this source."""
-        existing = (
-            (
-                await session.execute(
-                    select(KBChunk).where(
-                        KBChunk.project_id == project_id,
-                        KBChunk.source_type == source_type,
-                        KBChunk.source_id == source_id,
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        """Embed text, then atomically replace all chunks for this source."""
+        documents = [
+            IndexDocument(chunk, metadata_json or {})
+            for chunk in self.chunk_text(text)
+        ]
+        return await self.replace_source_chunks(
+            session,
+            project_id=project_id,
+            source_type=source_type,
+            source_id=source_id,
+            content_id=content_id,
+            document_type=document_type,
+            documents=documents,
+            confidential=confidential,
         )
-        for row in existing:
-            await session.delete(row)
 
-        chunks = self.chunk_text(text)
-        if not chunks:
-            return []
+    async def replace_source_chunks(
+        self,
+        session: AsyncSession,
+        *,
+        project_id: str,
+        source_type: str,
+        source_id: str,
+        documents: list[IndexDocument],
+        content_id: str | None = None,
+        document_type: str | None = None,
+        confidential: bool = False,
+    ) -> list[KBChunk]:
+        """Prepare and validate embeddings before atomically replacing a source index."""
+        prepared: list[IndexDocument] = []
+        for document in documents:
+            for text in self.chunk_text(document.text):
+                prepared.append(IndexDocument(text, document.metadata_json))
 
-        emb_res = await self.gateway.embed(texts=chunks, confidential=confidential)
-        vectors: list[list[float]] = list(emb_res.data.get("vectors", []))
-        emb_model = str(emb_res.data.get("embedding_model", PINNED_EMBEDDING_MODEL))
-        emb_host = str(emb_res.data.get("embedding_host", emb_res.host))
-
-        # FR-M5-07: Mixed-model indexes are prohibited
-        if emb_model != PINNED_EMBEDDING_MODEL:
-            raise ValueError(
-                f"Mixed embedding model rejected: expected '{PINNED_EMBEDDING_MODEL}', "
-                f"got '{emb_model}'"
-            )
-
-        now = datetime.now(UTC)
-        created: list[KBChunk] = []
-        for idx, (chunk_str, vec) in enumerate(zip(chunks, vectors, strict=False)):
-            row = KBChunk(
-                project_id=project_id,
-                source_type=source_type,
-                source_id=source_id,
-                content_id=content_id,
-                document_type=document_type,
-                chunk_index=idx,
-                text=chunk_str,
-                metadata_json=metadata_json or {},
-                embedding=vec,
-                embedding_model=emb_model,
-                embedding_host=emb_host,
-                embedded_at=now,
-            )
-            session.add(row)
-            created.append(row)
         await session.flush()
+        vectors: list[list[float]] = []
+        embedding_host = "localhost"
+        if prepared:
+            try:
+                embedding_result = await self.gateway.embed(
+                    texts=[item.text for item in prepared],
+                    confidential=confidential,
+                )
+            except Exception as exc:
+                raise KBIndexingError(
+                    "Embedding preparation failed; existing Knowledge Base entries were "
+                    "preserved. Retry synchronization when the embedding provider is available."
+                ) from exc
+
+            embedding_model = embedding_result.data.get("embedding_model")
+            raw_vectors = embedding_result.data.get("vectors")
+            if embedding_model != PINNED_EMBEDDING_MODEL:
+                raise KBIndexingError(
+                    f"Embedding model mismatch: expected {PINNED_EMBEDDING_MODEL}; "
+                    f"received {embedding_model!r}. Existing entries were preserved."
+                )
+            if not isinstance(raw_vectors, list) or len(raw_vectors) != len(prepared):
+                raise KBIndexingError(
+                    "Embedding provider returned an incomplete vector set; existing Knowledge "
+                    "Base entries were preserved. Retry synchronization."
+                )
+
+            for index, raw_vector in enumerate(raw_vectors):
+                if not isinstance(raw_vector, (list, tuple)):
+                    raise KBIndexingError(
+                        f"Embedding {index} is not a vector; existing entries were preserved."
+                    )
+                try:
+                    vector = [float(value) for value in raw_vector]
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise KBIndexingError(
+                        f"Embedding {index} contains a non-numeric value; existing entries "
+                        "were preserved."
+                    ) from exc
+                if len(vector) != 1024 or not all(math.isfinite(value) for value in vector):
+                    raise KBIndexingError(
+                        f"Embedding {index} must contain 1024 finite values; existing entries "
+                        "were preserved."
+                    )
+                vectors.append(vector)
+            embedding_host = str(
+                embedding_result.data.get("embedding_host") or embedding_result.host
+            )
+
+        try:
+            async with session.begin_nested():
+                existing = (
+                    (
+                        await session.execute(
+                            select(KBChunk).where(
+                                KBChunk.project_id == project_id,
+                                KBChunk.source_type == source_type,
+                                KBChunk.source_id == source_id,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                now = datetime.now(UTC)
+                created = [
+                    KBChunk(
+                        project_id=project_id,
+                        source_type=source_type,
+                        source_id=source_id,
+                        content_id=content_id,
+                        document_type=document_type,
+                        confidential=confidential,
+                        chunk_index=index,
+                        text=document.text,
+                        metadata_json=document.metadata_json,
+                        embedding=vector,
+                        embedding_model=PINNED_EMBEDDING_MODEL,
+                        embedding_host=embedding_host,
+                        embedded_at=now,
+                    )
+                    for index, (document, vector) in enumerate(zip(prepared, vectors, strict=True))
+                ]
+                session.add_all(created)
+                await session.flush()
+                for row in existing:
+                    await session.delete(row)
+                await session.flush()
+        except SQLAlchemyError as exc:
+            raise KBIndexingError(
+                "Database synchronization failed; the previous Knowledge Base entries were "
+                "preserved. Retry synchronization."
+            ) from exc
+
         return created
