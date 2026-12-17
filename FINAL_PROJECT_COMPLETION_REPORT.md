@@ -4,7 +4,8 @@
 
 - Repository: https://github.com/Scubek06/MediaGuardAI.git
 - Branch: `main`
-- Final publication commit: `7b86d50330dcd77f310ad8754e10a7a9d194862d0e6c`
+- Final publication commit: `b622189e80`
+- Subsequent documentation follow-up commits may advance `main` after this report; the remote is the authority.
 - Publication status: local `main` and `origin/main` match.
 - Visibility: unchanged; no public-visibility change was requested or made.
 
