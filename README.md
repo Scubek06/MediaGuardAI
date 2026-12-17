@@ -2,6 +2,19 @@
 
 MediaGuard AI is a full-stack media rights and audience intelligence platform. It combines secure project management, media processing, rights document analysis, audience NLP, retrieval-augmented generation, reporting, authentication, and provider-routed AI services.
 
+## Problem statement
+
+Media organizations need a practical way to organize uploaded media, inspect rights documents, detect potential conflicts, understand audience reactions, retrieve evidence, and prepare review-ready reports. Existing tools often separate these workflows and leave source traceability unclear.
+
+## Objectives
+
+- Preserve project and document provenance across the media workflow.
+- Support evidence-backed rights analysis with human-review checkpoints.
+- Analyze audience sentiment and topics without presenting uncertain AI output as legal fact.
+- Ground RAG responses in indexed project sources and expose stable citations.
+- Give reviewers, producers and rights staff role-scoped project access.
+- Provide a reproducible local and Docker setup for technical review.
+
 ## Implemented modules
 
 - **M1 Media Upload and Processing:** authenticated project-scoped uploads, metadata extraction, checksums, status tracking, transcription and OCR integrations.
