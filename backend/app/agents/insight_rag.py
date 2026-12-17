@@ -70,6 +70,7 @@ class InsightRecommendationAgent:
             "retrieved_chunks": [
                 {
                     "chunk_id": c.chunk_id,
+                    "project_id": project_id,
                     "source_type": c.source_type,
                     "source_id": c.source_id,
                     "content_id": c.content_id,

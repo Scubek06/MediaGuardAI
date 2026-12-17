@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { Link, useLocation } from 'react-router-dom'
 import {
   analyzeContract,
   confirmContract,
@@ -13,6 +14,7 @@ import {
   type MediaAsset,
   type VerificationResult,
 } from '../lib/api'
+import { WorkflowStatus } from './WorkflowStatus'
 
 interface RightsModulePanelProps {
   projectId: string
@@ -46,7 +48,17 @@ function parseNullableBoolean(value: FormDataEntryValue | null): boolean | null 
 }
 
 export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModulePanelProps) {
+  const location = useLocation()
+  const routeFocus = location.state as {
+    focusAssetId?: string
+    focusContractId?: string
+    focusClauseId?: string
+  } | null
+  const focusAssetId = routeFocus?.focusAssetId
+  const focusContractId = routeFocus?.focusContractId
+  const focusClauseId = routeFocus?.focusClauseId
   const canReviewContracts = userRole === 'admin' || userRole === 'rights_officer'
+  const canReviewRights = userRole === 'admin' || userRole === 'rights_officer'
   const [contracts, setContracts] = useState<ContractRecord[]>([])
   const [mediaAssets, setMediaAssets] = useState<MediaAsset[]>([])
   const [verifications, setVerifications] = useState<VerificationResult[]>([])
@@ -56,13 +68,17 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
   const [confidential, setConfidential] = useState(true)
   const [contractFile, setContractFile] = useState<File | null>(null)
   const [loading, setLoading] = useState(false)
+  const [contractsLoading, setContractsLoading] = useState(true)
   const [contractStage, setContractStage] = useState<'uploading' | 'extracting' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({})
+  const [selectedClauseId, setSelectedClauseId] = useState<string | null>(null)
+  const selectedContractId = useRef<string | null>(null)
 
   const refresh = useCallback(async () => {
     setLoading(true)
+    setContractsLoading(true)
     setError(null)
     try {
       const [cList, mList, vList] = await Promise.all([
@@ -74,23 +90,41 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
       setMediaAssets(mList)
       setVerifications(vList)
       if (cList.length > 0) {
-        setSelectedContract((prev) => cList.find((c) => c.id === prev?.id) ?? cList[0])
+        const selected = cList.find((contract) => contract.id === focusContractId) ??
+          cList.find((contract) => contract.id === selectedContractId.current) ??
+          cList[0]
+        selectedContractId.current = selected.id
+        setSelectedContract(selected)
+        if (focusClauseId && selected.clauses.some((clause) => clause.clause_id === focusClauseId)) {
+          setSelectedClauseId(focusClauseId)
+        }
       } else {
+        selectedContractId.current = null
         setSelectedContract(null)
       }
       if (mList.length > 0) {
-        setSelectedAssetId((current) => current || mList[0].id)
+        setSelectedAssetId((current) =>
+          mList.find((asset) => asset.id === focusAssetId)?.id ?? current ?? mList[0].id,
+        )
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load rights records')
     } finally {
       setLoading(false)
+      setContractsLoading(false)
     }
-  }, [projectId])
+  }, [focusAssetId, focusClauseId, focusContractId, projectId])
 
   useEffect(() => {
     void Promise.resolve().then(refresh)
   }, [refresh])
+
+  useEffect(() => {
+    if (!selectedClauseId || !selectedContract) return
+    const clauseRow = document.getElementById(`clause-${selectedClauseId}`)
+    clauseRow?.focus()
+    clauseRow?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  }, [selectedClauseId, selectedContract])
 
   async function handleUploadContract(e: FormEvent) {
     e.preventDefault()
@@ -414,7 +448,16 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
           )}
         </div>
 
-        {contracts.length === 0 ? (
+        {contractsLoading && contracts.length === 0 ? (
+          <p className="loading-state" role="status">Loading contracts and rights history...</p>
+        ) : contracts.length === 0 && error ? (
+          <div className="empty-state">
+            <p>Contracts and rights history could not be loaded.</p>
+            <button type="button" className="secondary-button" disabled={loading} onClick={() => void refresh()}>
+              Retry
+            </button>
+          </div>
+        ) : contracts.length === 0 ? (
           <p className="empty-state">No contracts uploaded yet.</p>
         ) : (
           <div className="split-list">
@@ -424,12 +467,16 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
                   type="button"
                   key={c.id}
                   className={`list-item ${selectedContract?.id === c.id ? 'selected' : ''}`}
-                  onClick={() => setSelectedContract(c)}
+                  onClick={() => {
+                    selectedContractId.current = c.id
+                    setSelectedContract(c)
+                    setSelectedClauseId(null)
+                  }}
                 >
                   <strong>{c.title}</strong>
                   <span>
-                    {c.document_type} · {c.status} · KB: {c.kb_sync_status} ·{' '}
-                    {c.clauses.length} clause(s)
+                    {c.document_type} · <WorkflowStatus status={c.status} /> · KB:{' '}
+                    <WorkflowStatus status={c.kb_sync_status} /> · {c.clauses.length} clause(s)
                   </span>
                 </button>
               ))}
@@ -437,6 +484,11 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
 
             {selectedContract && (
               <div className="detail-pane">
+                <h4>Contract details</h4>
+                <p className="muted-copy">
+                  {selectedContract.filename} · {selectedContract.document_type} · {selectedContract.page_count} page(s)
+                  {selectedContract.confidential && ' · Confidential'}
+                </p>
                 <p className="muted-copy">
                   Extraction status: <strong>{selectedContract.status}</strong> · Knowledge Base
                   sync: <strong>{selectedContract.kb_sync_status}</strong>
@@ -459,9 +511,17 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
                   Extraction: <strong>{selectedContract.extraction_method ?? 'local'}</strong> ·
                   Provider: <strong>{selectedContract.audit.provider}</strong> (
                   {selectedContract.audit.model})
-                  {selectedContract.audit.degraded && (
-                    <span className="badge badge-warn">Degraded mode</span>
-                  )}
+                  {selectedContract.audit.degraded && <WorkflowStatus status="degraded" />}
+                </p>
+                {selectedContract.extracted_text_preview && (
+                  <details className="contract-source-preview">
+                    <summary>Extracted document text preview</summary>
+                    <pre>{selectedContract.extracted_text_preview}</pre>
+                  </details>
+                )}
+                <p className="notice-inline">
+                  Extracted clauses are AI-assisted analysis and require human review. They are not
+                  legal validation.
                 </p>
                 <div className="table-wrap">
                   <table>
@@ -478,7 +538,12 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
                     </thead>
                     <tbody>
                       {selectedContract.clauses.map((cl) => (
-                        <tr key={cl.clause_id}>
+                        <tr
+                          key={cl.clause_id}
+                          id={`clause-${cl.clause_id}`}
+                          tabIndex={-1}
+                          className={selectedClauseId === cl.clause_id ? 'clause-focused' : undefined}
+                        >
                           <td>p.{cl.source_page}</td>
                           <td>{cl.clause_type}</td>
                           <td>{cl.territory ?? '—'}</td>
@@ -505,7 +570,9 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
                                 cl.review_status === 'confirmed' ? 'badge-sage' : 'badge-warn'
                               }`}
                             >
-                              {cl.review_status}
+                              {cl.review_status === 'extracted'
+                                ? 'AI extracted · review required'
+                                : cl.review_status}
                             </span>
                             {canReviewContracts && cl.review_status !== 'confirmed' && (
                               <button
@@ -660,34 +727,40 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
             <div key={ver.request_id} className="verification-block">
               <div className="panel-header">
                 <div>
-                  <h4>Overall status: {ver.overall_status}</h4>
+                  <h4>Overall status: <WorkflowStatus status={ver.overall_status} /></h4>
                   <p className="muted-copy">{ver.explanation}</p>
+                  <Link
+                    className="text-action"
+                    to={`/projects/${projectId}/media`}
+                    state={{ focusAssetId: ver.asset_id }}
+                  >
+                    Open related media
+                    {mediaAssets.find((asset) => asset.id === ver.asset_id)
+                      ? ` · ${mediaAssets.find((asset) => asset.id === ver.asset_id)?.project_metadata.title ?? mediaAssets.find((asset) => asset.id === ver.asset_id)?.filename}`
+                      : ` · ${ver.asset_id.slice(0, 8)}`}
+                  </Link>
                 </div>
                 <span className="badge">
                   {ver.audit.provider} / {ver.audit.model}
-                  {ver.audit.degraded ? ' (degraded)' : ''}
+                  {ver.audit.degraded ? ' · degraded' : ''}
                 </span>
               </div>
               <p className="notice-inline">{ver.decision_support_notice}</p>
 
               <div className="flags-grid">
+                {ver.flags.length === 0 && (
+                  <p className="empty-state">
+                    No flags were returned for this verification. This is not a legal clearance
+                    guarantee.
+                  </p>
+                )}
                 {ver.flags.map((flg) => (
                   <article key={flg.flag_id} className="flag-card">
                     <div className="flag-top">
                       <span className="badge badge-warn">
                         {flg.severity.toUpperCase()} · {flg.flag_type}
                       </span>
-                      <span
-                        className={`badge ${
-                          flg.status === 'confirmed'
-                            ? 'badge-sage'
-                            : flg.status === 'dismissed'
-                              ? ''
-                              : 'badge-warn'
-                        }`}
-                      >
-                        {flg.status}
-                      </span>
+                      <WorkflowStatus status={flg.status} />
                     </div>
                     <p>{flg.explanation}</p>
                     <p className="evidence-quote">
@@ -696,42 +769,70 @@ export function RightsModulePanel({ projectId, userRole, onChanged }: RightsModu
                       {flg.evidence.media_timestamp ? `Media ${flg.evidence.media_timestamp} · ` : ''}
                       {flg.evidence.span ?? 'No span'}
                     </p>
+                    {flg.clause_ids.map((clauseId) => {
+                      const sourceContract = contracts.find(
+                        (contract) => contract.id === flg.evidence.document_id,
+                      )
+                      const sourceClause = sourceContract?.clauses.find(
+                        (clause) => clause.clause_id === clauseId,
+                      )
+                      return sourceContract && sourceClause ? (
+                        <button
+                          key={clauseId}
+                          type="button"
+                          className="text-action"
+                          onClick={() => {
+                            selectedContractId.current = sourceContract.id
+                            setSelectedContract(sourceContract)
+                            setSelectedClauseId(clauseId)
+                          }}
+                        >
+                          View referenced clause · page {sourceClause.source_page}
+                        </button>
+                      ) : null
+                    })}
                     {flg.reviewer && (
                       <p className="muted-copy">
                         Reviewed by <strong>{flg.reviewer}</strong>
                         {flg.decision_note ? ` — "${flg.decision_note}"` : ''}
                       </p>
                     )}
-                    <div className="flag-actions">
-                      <input
-                        type="text"
-                        placeholder="Optional reviewer note"
-                        value={decisionNotes[flg.flag_id] ?? ''}
-                        onChange={(e) =>
-                          setDecisionNotes((prev) => ({ ...prev, [flg.flag_id]: e.target.value }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="primary-button"
-                        disabled={loading}
-                        onClick={() =>
-                          void handleFlagDecision(ver.request_id, flg.flag_id, 'confirmed')
-                        }
-                      >
-                        Confirm flag
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        disabled={loading}
-                        onClick={() =>
-                          void handleFlagDecision(ver.request_id, flg.flag_id, 'dismissed')
-                        }
-                      >
-                        Dismiss
-                      </button>
-                    </div>
+                    {canReviewRights ? (
+                      <div className="flag-actions">
+                        <label className="field">
+                          <span>Reviewer note (optional)</span>
+                          <input
+                            type="text"
+                            value={decisionNotes[flg.flag_id] ?? ''}
+                            onChange={(e) =>
+                              setDecisionNotes((prev) => ({ ...prev, [flg.flag_id]: e.target.value }))
+                            }
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="primary-button"
+                          disabled={loading || flg.status !== 'open'}
+                          onClick={() =>
+                            void handleFlagDecision(ver.request_id, flg.flag_id, 'confirmed')
+                          }
+                        >
+                          Confirm flag
+                        </button>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={loading || flg.status !== 'open'}
+                          onClick={() =>
+                            void handleFlagDecision(ver.request_id, flg.flag_id, 'dismissed')
+                          }
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="muted-copy">Reviewer decisions require a rights officer or administrator.</p>
+                    )}
                   </article>
                 ))}
               </div>

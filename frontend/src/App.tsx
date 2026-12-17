@@ -30,10 +30,12 @@ import {
   Routes,
   useLocation,
   useNavigate,
+  useOutletContext,
   useParams,
 } from 'react-router-dom'
 import './App.css'
 import { AudienceModulePanel } from './components/AudienceModulePanel'
+import { AdminAuditLogsPage, AdminOverviewPage, AdminProvidersPage, AdminUsersPage } from './components/AdminPages'
 import { AuthPanel } from './components/AuthPanel'
 import { PublicLandingPage } from './components/PublicLandingPage'
 import { MediaModulePanel } from './components/MediaModulePanel'
@@ -41,6 +43,7 @@ import { RagModulePanel } from './components/RagModulePanel'
 import { ReportsSystemPanel } from './components/ReportsSystemPanel'
 import { RightsModulePanel } from './components/RightsModulePanel'
 import { SessionProvider } from './components/SessionProvider'
+import { NotificationProvider } from './components/NotificationProvider'
 import { DashboardPage, ProjectLanding, ProjectsPage, type AppShellContextValue } from './components/WorkspacePages'
 import { useSession } from './components/useSession'
 import {
@@ -80,9 +83,11 @@ interface ProjectLoadState {
 function App() {
   return (
     <SessionProvider>
-      <BrowserRouter>
-        <AppRoutes />
-      </BrowserRouter>
+      <NotificationProvider>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </NotificationProvider>
     </SessionProvider>
   )
 }
@@ -104,10 +109,10 @@ function AppRoutes() {
           <Route path="/projects/:projectId/audience" element={<AudiencePage />} />
           <Route path="/projects/:projectId/knowledge-base" element={<KnowledgeBasePage />} />
           <Route path="/projects/:projectId/reports" element={<ReportsPage />} />
-          <Route path="/admin" element={<RequireAdmin><AdminSection title="Administration" /></RequireAdmin>} />
-          <Route path="/admin/users" element={<RequireAdmin><AdminSection title="User management" /></RequireAdmin>} />
-          <Route path="/admin/providers" element={<RequireAdmin><AdminSection title="Provider management" /></RequireAdmin>} />
-          <Route path="/admin/audit-logs" element={<RequireAdmin><AdminSection title="Audit logs" /></RequireAdmin>} />
+          <Route path="/admin" element={<RequireAdmin><AdminOverviewPage /></RequireAdmin>} />
+          <Route path="/admin/users" element={<RequireAdmin><AdminUsersPage /></RequireAdmin>} />
+          <Route path="/admin/providers" element={<RequireAdmin><AdminProvidersPage /></RequireAdmin>} />
+          <Route path="/admin/audit-logs" element={<RequireAdmin><AdminAuditLogsPage /></RequireAdmin>} />
           <Route path="/profile" element={<ProfilePage />} />
         </Route>
       </Route>
@@ -286,6 +291,7 @@ function AppShell() {
         }
       }}
     >
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       {mobileOpen && <button className="mobile-scrim" type="button" aria-label="Close navigation" onClick={() => setMobileOpen(false)} />}
       <aside
         className={`sidebar ${mobileOpen ? 'mobile-open' : ''}`}
@@ -323,21 +329,29 @@ function AppShell() {
           <SideLink to="/dashboard" label="Dashboard" icon={<LayoutDashboard size={18} />} />
           <SideLink to="/projects" label="Projects" icon={<FolderKanban size={18} />} />
         </nav>
-        <div className="nav-caption section-caption">PROJECT MODULES</div>
-        <nav className="side-nav" aria-label="Project modules">
-          {projectNavigation.map(({ label, suffix, icon: Icon }) => (
-            <NavLink
-              key={suffix}
-              to={projectPath(suffix)}
-              title={label}
-              aria-label={label}
-              className={({ isActive }) => `side-link ${isActive && projectId ? 'active' : ''}`}
-              onClick={() => setMobileOpen(false)}
-            >
-              <Icon size={18} aria-hidden="true" /><span>{label}</span>
-            </NavLink>
-          ))}
-        </nav>
+        {projectId ? (
+          <>
+            <div className="nav-caption section-caption">PROJECT MODULES</div>
+            <nav className="side-nav" aria-label="Project modules">
+              {projectNavigation.map(({ label, suffix, icon: Icon }) => (
+                <NavLink
+                  key={suffix}
+                  to={projectPath(suffix)}
+                  title={label}
+                  aria-label={label}
+                  className={({ isActive }) => `side-link ${isActive ? 'active' : ''}`}
+                  onClick={() => setMobileOpen(false)}
+                >
+                  <Icon size={18} aria-hidden="true" /><span>{label}</span>
+                </NavLink>
+              ))}
+            </nav>
+          </>
+        ) : (
+          <div className="nav-caption section-caption">
+            <Link to="/projects" onClick={() => setMobileOpen(false)}>Open a project to access its modules</Link>
+          </div>
+        )}
         {user?.role === 'admin' && <>
           <div className="nav-caption section-caption">PLATFORM</div>
           <nav className="side-nav" aria-label="Administration">
@@ -373,7 +387,7 @@ function AppShell() {
             </div>
           </div>
         </header>
-        <main className="page-content">
+        <main className="page-content" id="main-content" tabIndex={-1}>
           {projectLoading ? <ProjectSkeleton /> : projectError ? (
             criticalProjectError ? <ProjectUnavailable error={projectError} /> : <RetryPanel title="Project could not be loaded" message={errorMessage(projectError)} onRetry={refreshCurrentProject} />
           ) : <Outlet context={shellContext} />}
@@ -434,25 +448,38 @@ function KnowledgeBasePage() {
 
 function ReportsPage() {
   const { projectId = '' } = useParams()
-  const { user } = useSession()
-  const [health, setHealth] = useState<SystemHealth | null>(null)
-  useEffect(() => { getSystemHealth().then(setHealth).catch(() => setHealth(null)) }, [])
-  return <ProjectModuleFrame title="Reports" description="Generate review-ready project reports and download previous exports."><ReportsSystemPanel projectId={projectId} user={user} health={health} onRefreshHealth={() => { void getSystemHealth().then(setHealth).catch(() => setHealth(null)) }} /></ProjectModuleFrame>
+  const { health, healthError, healthLoading, refreshHealth } = useOutletContext<AppShellContextValue>()
+  return <ProjectModuleFrame title="Reports" description="Generate review-ready project reports and download previous exports."><ReportsSystemPanel projectId={projectId} health={health} healthError={healthError} healthLoading={healthLoading} onRefreshHealth={refreshHealth} /></ProjectModuleFrame>
 }
 
 function ProfilePage() {
   const { user, logout } = useSession()
   const navigate = useNavigate()
-  return <section className="surface-card profile-card"><div className="profile-card-avatar">{user?.full_name.split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase()}</div><div><p className="eyebrow">ACCOUNT</p><h2>{user?.full_name}</h2><p className="muted">{user?.email}</p><span className="role-badge">{user?.role.replaceAll('_', ' ')}</span></div><p className="profile-note">Profile details are managed by your account administrator. This backend currently supports profile retrieval but not profile editing.</p><button className="button button-secondary" type="button" onClick={() => { logout(); navigate('/login', { replace: true }) }}><LogOut size={16} /> Sign out</button></section>
-}
-
-function AdminSection({ title }: { title: string }) {
-  const items = [
-    { label: 'User management', to: '/admin/users', icon: Users },
-    { label: 'Provider management', to: '/admin/providers', icon: Activity },
-    { label: 'Audit logs', to: '/admin/audit-logs', icon: FileText },
-  ]
-  return <div className="page-intro"><p className="eyebrow">PLATFORM CONTROLS</p><h2>{title}</h2><p className="muted">Administrative interfaces are routed and protected. Detailed management views will be added in the next implementation task.</p><div className="module-link-grid">{items.map(({ label, to, icon: Icon }) => <Link key={to} to={to} className="module-link-card"><Icon size={21} /><strong>{label}</strong><span>Admin access required <ChevronRight size={15} /></span></Link>)}</div><div className="notice-card"><ShieldCheck size={19} /><span>These routes require an authenticated administrator account. No placeholder user or provider data is shown.</span></div></div>
+  return (
+    <section className="surface-card profile-card" aria-labelledby="profile-heading">
+      <div className="profile-card-avatar" aria-hidden="true">
+        {user?.full_name.split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase()}
+      </div>
+      <div>
+        <p className="eyebrow">ACCOUNT</p>
+        <h2 id="profile-heading">{user?.full_name}</h2>
+        <p className="muted">{user?.email}</p>
+        <span className="role-badge">{user?.role.replaceAll('_', ' ')}</span>
+      </div>
+      <dl className="profile-details">
+        <div><dt>Account status</dt><dd>{user?.is_active ? 'Active' : 'Disabled'}</dd></div>
+        <div><dt>Account ID</dt><dd><code>{user?.id}</code></dd></div>
+        <div><dt>Created</dt><dd>{user?.created_at ? new Date(user.created_at).toLocaleString() : 'Unavailable'}</dd></div>
+      </dl>
+      <p className="profile-note">
+        Profile editing, password changes, and account recovery are not available from this interface.
+        Role and account status changes require an authorized administrator.
+      </p>
+      <button className="button button-secondary" type="button" onClick={() => { logout(); navigate('/login', { replace: true }) }}>
+        <LogOut size={16} /> Sign out
+      </button>
+    </section>
+  )
 }
 
 function ForbiddenPage() {

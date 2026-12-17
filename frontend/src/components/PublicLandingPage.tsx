@@ -101,10 +101,8 @@ export function PublicLandingPage() {
                   Dashboard
                 </Link>
               )}
-              <Link className="landing-login-link" to="/login" onClick={closeMenu}>Login</Link>
-              <Link className="button button-primary landing-signup-link" to="/register" onClick={closeMenu}>
-                Sign Up
-              </Link>
+              {!user && <Link className="landing-login-link" to="/login" onClick={closeMenu}>Login</Link>}
+              {!user && <Link className="button button-primary landing-signup-link" to="/register" onClick={closeMenu}>Sign Up</Link>}
             </div>
           </nav>
         </div>
@@ -124,12 +122,20 @@ export function PublicLandingPage() {
                 AI-powered analysis.
               </p>
               <div className="landing-hero-actions">
-                <Link className="button button-primary" to="/login">
-                  Login <ArrowRight size={17} />
-                </Link>
-                <Link className="button landing-secondary-cta" to="/register">
-                  Get Started <ArrowRight size={17} />
-                </Link>
+                {user ? (
+                  <Link className="button button-primary" to="/dashboard">
+                    Open dashboard <ArrowRight size={17} />
+                  </Link>
+                ) : (
+                  <>
+                    <Link className="button button-primary" to="/login">
+                      Login <ArrowRight size={17} />
+                    </Link>
+                    <Link className="button landing-secondary-cta" to="/register">
+                      Get Started <ArrowRight size={17} />
+                    </Link>
+                  </>
+                )}
               </div>
               <p className="landing-human-review">
                 <ShieldCheck size={17} />
@@ -192,8 +198,8 @@ export function PublicLandingPage() {
                 AI-generated outputs provide context and indicators to inform human review. They
                 do not replace professional judgment or legal advice.
               </p>
-              <Link className="landing-about-link" to="/register">
-                Explore the workspace <ArrowRight size={16} />
+              <Link className="landing-about-link" to={user ? '/dashboard' : '/register'}>
+                {user ? 'Open the workspace' : 'Explore the workspace'} <ArrowRight size={16} />
               </Link>
             </div>
           </div>
@@ -207,7 +213,9 @@ export function PublicLandingPage() {
             <span>MediaGuard<strong>AI</strong></span>
           </Link>
           <span>Thoughtful analysis. Human-led decisions.</span>
-          <div><Link to="/login">Login</Link><Link to="/register">Sign Up</Link></div>
+          <div>
+            {user ? <Link to="/dashboard">Dashboard</Link> : <><Link to="/login">Login</Link><Link to="/register">Sign Up</Link></>}
+          </div>
         </div>
       </footer>
     </div>

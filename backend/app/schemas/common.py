@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+UserRole = Literal["rights_officer", "producer", "audience_analyst", "admin"]
 
 
 class ErrorDetail(BaseModel):
@@ -42,3 +45,11 @@ class TimestampMixin(BaseModel):
     """UTC timestamp helper."""
 
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class FlagDecisionRequest(BaseModel):
+    """Request to confirm or dismiss a verification flag (FR-M3-10, NFR-U-01)."""
+
+    conflict_id: str
+    decision: Literal["confirmed", "dismissed"]
+    note: str | None = None

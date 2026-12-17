@@ -324,7 +324,11 @@ async def analyze_audience(
     task.progress = 100
     task.status_message = f"Analyzed {insight.dataset_size} valid comments"
     task.completed_at = datetime.now(UTC)
-    task.result_payload = {"content_id": content.id, "insight_id": insight.id}
+    task.result_payload = {
+        "content_id": content.id,
+        "insight_id": insight.id,
+        "degraded": insight.degraded,
+    }
 
     session.add(
         AIAgentLog(

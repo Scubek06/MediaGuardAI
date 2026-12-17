@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +21,12 @@ from app.core.security import get_current_user, record_audit_log, verify_project
 from app.db.session import get_db_session
 from app.models.entities import (
     AIAgentLog,
+    AITask,
     AudienceInsightRecord,
     ConflictRecord,
     Contract,
     ContractClause,
+    KBChunk,
     MediaAsset,
     MediaMetadata,
     PublishedContent,
@@ -37,15 +41,63 @@ from app.schemas.audience_rag_reports import ReportGenerateRequest, ReportRespon
 router = APIRouter(tags=["Module 6: Reports"])
 
 
+def _build_report_traceability(
+    *,
+    assets: Sequence[MediaAsset],
+    contracts: Sequence[Contract],
+    verification: VerificationResult | None,
+    audience_analysis: AudienceInsightRecord | None,
+    cited_chunks: Sequence[KBChunk],
+) -> dict[str, Any]:
+    """Build provenance only from records already scoped to the requested project."""
+    return {
+        "source_media_ids": [asset.id for asset in assets],
+        "contract_ids": [contract.id for contract in contracts],
+        "rights_verification_ids": [verification.id] if verification else [],
+        "rights_verification_request_ids": [verification.request_id] if verification else [],
+        "audience_analysis_ids": [audience_analysis.id] if audience_analysis else [],
+        "rag_source_ids": [chunk.id for chunk in cited_chunks],
+        "rag_sources": [
+            {
+                "chunk_id": chunk.id,
+                "source_type": chunk.source_type,
+                "source_id": chunk.source_id,
+                "content_id": chunk.content_id,
+                "clause_id": (
+                    chunk.metadata_json.get("clause_id")
+                    if isinstance(chunk.metadata_json, dict)
+                    else None
+                ),
+            }
+            for chunk in cited_chunks
+        ],
+    }
+
+
 def _serialize_report(r: Report) -> ReportResponse:
+    traceability = r.summary_json.get("traceability", {})
+    if not isinstance(traceability, dict):
+        traceability = {}
     return ReportResponse(
         id=r.id,
         project_id=r.project_id,
+        task_id=traceability.get("task_id"),
+        task_ids=traceability.get("task_ids", []),
         report_type=r.report_type,
         format=r.format,
         title=r.title,
         file_path=r.file_path,
         download_url=f"/api/reports/{r.id}/download",
+        source_media_ids=traceability.get("source_media_ids", []),
+        contract_ids=traceability.get("contract_ids", []),
+        rights_verification_ids=traceability.get("rights_verification_ids", []),
+        rights_verification_request_ids=traceability.get(
+            "rights_verification_request_ids", []
+        ),
+        audience_analysis_ids=traceability.get("audience_analysis_ids", []),
+        rag_source_ids=traceability.get("rag_source_ids", []),
+        rag_sources=traceability.get("rag_sources", []),
+        status="completed",
         summary_json=r.summary_json,
         audit={
             "provider": r.provider,
@@ -75,6 +127,11 @@ async def generate_report(
 
     assets = (
         (await session.execute(select(MediaAsset).where(MediaAsset.project_id == project.id)))
+        .scalars()
+        .all()
+    )
+    contracts = (
+        (await session.execute(select(Contract).where(Contract.project_id == project.id)))
         .scalars()
         .all()
     )
@@ -152,6 +209,47 @@ async def generate_report(
         .scalars()
         .all()
     )
+    cited_chunk_ids = {
+        evidence_id
+        for recommendation in recs
+        for evidence_id in recommendation.supporting_evidence_ids
+        if isinstance(evidence_id, str)
+    }
+    cited_chunks = (
+        (
+            await session.execute(
+                select(KBChunk).where(
+                    KBChunk.project_id == project.id,
+                    KBChunk.id.in_(cited_chunk_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if cited_chunk_ids
+        else []
+    )
+    traceability = _build_report_traceability(
+        assets=assets,
+        contracts=contracts,
+        verification=latest_ver,
+        audience_analysis=latest_insight,
+        cited_chunks=cited_chunks,
+    )
+
+    task = AITask(
+        project_id=project.id,
+        task_type="report_generation",
+        status="running",
+        progress=10,
+        status_message="Generating report",
+        input_payload=traceability,
+        started_at=datetime.now(UTC),
+    )
+    session.add(task)
+    await session.flush()
+    traceability = {**traceability, "task_id": task.id, "task_ids": [task.id]}
+    await session.commit()
 
     rights_data: dict[str, Any] = {
         "overall_status": latest_ver.overall_status if latest_ver else "Pending review",
@@ -238,22 +336,35 @@ async def generate_report(
 
     output_dir = settings.storage_root / "projects" / project.id / "reports"
     builder = ReportBuilderAgent(gateway=gateway)
-    file_path, provider, model, host, degraded = await builder.generate_report(
-        output_dir=output_dir,
-        project_name=project.name,
-        report_type=payload.report_type,
-        fmt=payload.format,
-        rights_data=rights_data,
-        audience_data=audience_data,
-        recommendations=[
-            {
-                "text": r.text,
-                "supporting_evidence_ids": r.supporting_evidence_ids,
-            }
-            for r in recs
-        ],
-        audit_appendix=audit_appendix,
-    )
+    try:
+        file_path, provider, model, host, degraded = await builder.generate_report(
+            output_dir=output_dir,
+            project_name=project.name,
+            report_type=payload.report_type,
+            fmt=payload.format,
+            rights_data=rights_data,
+            audience_data=audience_data,
+            recommendations=[
+                {
+                    "text": r.text,
+                    "supporting_evidence_ids": [
+                        evidence_id
+                        for evidence_id in r.supporting_evidence_ids
+                        if evidence_id in traceability["rag_source_ids"]
+                    ],
+                }
+                for r in recs
+            ],
+            audit_appendix=audit_appendix,
+        )
+    except Exception as exc:
+        task.status = "failed"
+        task.progress = 100
+        task.status_message = "Report generation failed"
+        task.error_message = f"Report generation failed ({type(exc).__name__})."
+        task.completed_at = datetime.now(UTC)
+        await session.commit()
+        raise
 
     title = payload.title or f"{project.name} — {payload.report_type.title()} Report"
     report = Report(
@@ -267,6 +378,7 @@ async def generate_report(
             "overall_status": rights_data["overall_status"],
             "flags_count": len(flags),
             "dataset_size": audience_data.get("dataset_size", 0),
+            "traceability": traceability,
         },
         provider=provider,
         model=model,
@@ -275,10 +387,20 @@ async def generate_report(
     )
     session.add(report)
     await session.flush()
+    task.status = "completed"
+    task.progress = 100
+    task.status_message = "Report generated"
+    task.result_payload = {
+        "report_id": report.id,
+        "rag_source_ids": traceability["rag_source_ids"],
+        "rag_sources": traceability["rag_sources"],
+        "degraded": degraded,
+    }
+    task.completed_at = datetime.now(UTC)
 
     session.add(
         AIAgentLog(
-            task_id=None,
+            task_id=task.id,
             agent_name="ReportAgent",
             action="generate_report",
             status="completed",

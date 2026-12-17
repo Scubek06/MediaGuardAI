@@ -1,4 +1,4 @@
-export type HealthStatus = 'healthy' | 'degraded' | 'unhealthy'
+﻿export type HealthStatus = 'healthy' | 'degraded' | 'unhealthy'
 export type UserRole = 'rights_officer' | 'producer' | 'audience_analyst' | 'admin'
 
 export interface SubsystemStatus {
@@ -472,6 +472,25 @@ export interface TaskStatus {
   updated_at: string
 }
 
+export interface AuditLogItem {
+  id: string
+  user_id: string | null
+  project_id: string | null
+  action: string
+  resource_type: string
+  resource_id: string | null
+  details: Record<string, unknown> | null
+  ip_address: string | null
+  created_at: string
+}
+
+export interface AdminAuditLogsResponse {
+  items: AuditLogItem[]
+  total: number
+  limit: number
+  offset: number
+}
+
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000/api'
 const TOKEN_STORAGE_KEY = 'mediaguard_access_token'
 const REFRESH_TOKEN_STORAGE_KEY = 'mediaguard_refresh_token'
@@ -576,7 +595,16 @@ async function apiRequest<T>(
     headers.set('Content-Type', 'application/json')
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers })
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw new ApiError(
+      'Unable to reach the MediaGuard AI backend. Please ensure the backend is running and try again.',
+      0,
+    )
+  }
   if (response.status === 401 && options.retriedAfterRefresh) {
     notifySessionExpired()
   } else if (response.status === 401 && options.refreshOnUnauthorized !== false) {
@@ -838,6 +866,21 @@ export async function listKbChunks(projectId: string): Promise<KBChunkItem[]> {
   return apiRequest<KBChunkItem[]>(`/kb/chunks?project_id=${encodeURIComponent(projectId)}`)
 }
 
+export async function indexKbSource(payload: {
+  project_id: string
+  source_type?: string
+  source_id: string
+  text: string
+  content_id?: string
+  document_type?: string
+  confidential?: boolean
+}): Promise<{ indexed_chunks: number; embedding_model: string | null; embedding_host: string | null }> {
+  return apiRequest('/kb/index', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
 export async function generateReport(payload: {
   project_id: string
   report_type: 'rights' | 'audience' | 'combined'
@@ -870,13 +913,22 @@ async function apiDownload(path: string): Promise<Blob> {
   const token = getStoredToken()
   const headers = new Headers()
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  let response = await fetch(`${API_BASE_URL}${path}`, { headers })
-  if (response.status === 401 && await refreshStoredSession()) {
-    headers.set('Authorization', `Bearer ${getStoredToken()}`)
+  let response: Response
+  try {
     response = await fetch(`${API_BASE_URL}${path}`, { headers })
-    if (response.status === 401) notifySessionExpired()
-  } else if (response.status === 401) {
-    notifySessionExpired()
+    if (response.status === 401 && await refreshStoredSession()) {
+      headers.set('Authorization', `Bearer ${getStoredToken()}`)
+      response = await fetch(`${API_BASE_URL}${path}`, { headers })
+      if (response.status === 401) notifySessionExpired()
+    } else if (response.status === 401) {
+      notifySessionExpired()
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
+    throw new ApiError(
+      'Unable to download this file because the MediaGuard AI backend could not be reached.',
+      0,
+    )
   }
   if (!response.ok) {
     let message = `Download failed (${response.status})`
@@ -925,8 +977,14 @@ export async function overrideAdminProvider(
   })
 }
 
-export async function listAdminUsers(): Promise<{ items: UserProfile[]; total: number }> {
-  return apiRequest('/admin/users')
+export async function listAdminUsers(limit = 50, offset = 0): Promise<{ items: UserProfile[]; total: number; limit: number; offset: number }> {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  return apiRequest(`/admin/users?${query.toString()}`)
+}
+
+export async function listAdminAuditLogs(limit = 50, offset = 0): Promise<AdminAuditLogsResponse> {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  return apiRequest(`/admin/audit-logs?${query.toString()}`)
 }
 
 export async function updateAdminUser(

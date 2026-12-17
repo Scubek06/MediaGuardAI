@@ -89,6 +89,12 @@ class Project(Base):
     contracts: Mapped[list[Contract]] = relationship(
         back_populates="project", cascade="all, delete-orphan"
     )
+    audience_insights_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    open_conflicts_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
 
 
 class MediaAsset(Base):
@@ -293,6 +299,13 @@ class Contract(Base):
     host: Mapped[str] = mapped_column(String(128), nullable=False, default="localhost")
     degraded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_verification_result_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("verification_results.id"), nullable=True
+    )
+    report_linkage_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
 
     project: Mapped[Project] = relationship(back_populates="contracts")
     parties: Mapped[list[ContractParty]] = relationship(
@@ -517,6 +530,39 @@ class PublishedContent(Base):
         JSONDictType, nullable=False, default=dict
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AudienceHistoricalRecord(Base):
+    """Historical audience analytics tracking for trend analysis over time (TASK 6)."""
+
+    __tablename__ = "audience_historical"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    content_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("published_content.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    record_date: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+    dataset_size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sentiment_distribution: Mapped[dict[str, float]] = mapped_column(
+        JSONDictType, nullable=False, default=dict
+    )
+    topics: Mapped[list[str]] = mapped_column(JSONDictType, nullable=False, default=list)
+    aspects: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONDictType, nullable=False, default=list
+    )
+    complaints: Mapped[list[str]] = mapped_column(JSONDictType, nullable=False, default=list)
+    suggestions: Mapped[list[str]] = mapped_column(JSONDictType, nullable=False, default=list)
+    language_mix: Mapped[dict[str, float]] = mapped_column(
+        JSONDictType, nullable=False, default=dict
+    )
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    limitations: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="xlm-r")
+    host: Mapped[str] = mapped_column(String(128), nullable=False, default="localhost")
+    degraded: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class AudienceComment(Base):

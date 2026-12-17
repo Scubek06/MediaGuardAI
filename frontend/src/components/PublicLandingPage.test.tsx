@@ -79,7 +79,7 @@ describe('PublicLandingPage', () => {
     })
     renderLandingPage()
 
-    const dashboard = screen.getByRole('link', { name: 'Dashboard' })
+    const dashboard = screen.getAllByRole('link', { name: 'Dashboard' })[0]
     expect(dashboard).toHaveAttribute('href', '/dashboard')
     const menuButton = screen.getByRole('button', { name: 'Open navigation menu' })
     fireEvent.click(menuButton)

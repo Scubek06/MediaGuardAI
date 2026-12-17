@@ -30,7 +30,7 @@ capabilities:
       - name: gemini
         provider_type: gemini
         host: cloud_google_ai_studio
-        model: gemini-2.5-flash
+        model: gemini-3.5-flash-lite
         enabled: true
         env_key: GEMINI_API_KEY
         allows_confidential: false
@@ -140,7 +140,7 @@ capabilities:
       - name: gemini
         provider_type: gemini_text
         host: cloud_google_ai_studio
-        model: gemini-2.5-flash
+        model: gemini-3.5-flash-lite
         enabled: true
         env_key: GEMINI_API_KEY
         allows_confidential: false
@@ -287,7 +287,7 @@ capabilities:
         allows_confidential: true
         account_data_opt_out_verified: true
         cost_tier: local_free
-        terms_verified_at: "2026-12-15"
+        terms_verified_at: "2026-12-17"
         timeout_seconds: 60
         max_retries: 0
         rate_limits: {}
@@ -306,10 +306,10 @@ capabilities:
         rate_limits:
           rpm: 15
           rpd: 500
-      - name: gemini_pdf_ocr
+      - name: gemini_ocr
         provider_type: gemini_ocr
         host: cloud_google_ai_studio
-        model: gemini-2.5-flash
+        model: gemini-3.5-flash-lite
         enabled: true
         env_key: GEMINI_API_KEY
         allows_confidential: false

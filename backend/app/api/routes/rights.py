@@ -473,7 +473,12 @@ async def analyze_contract(
     task.progress = 100
     task.status_message = f"Extracted {len(clause_records)} clauses"
     task.completed_at = datetime.now(UTC)
-    task.result_payload = {"contract_id": contract.id, "clauses_count": len(clause_records)}
+    task.result_payload = {
+        "contract_id": contract.id,
+        "clauses_count": len(clause_records),
+        "degraded": contract.degraded,
+        "requires_human_review": True,
+    }
 
     session.add(
         AIAgentLog(
@@ -880,7 +885,11 @@ async def verify_rights(
     task.progress = 100
     task.status_message = f"Verification status: {ver_res.overall_status}"
     task.completed_at = datetime.now(UTC)
-    task.result_payload = {"request_id": ver_req.id, "overall_status": ver_res.overall_status}
+    task.result_payload = {
+        "request_id": ver_req.id,
+        "overall_status": ver_res.overall_status,
+        "degraded": ver_res.degraded,
+    }
 
     session.add(
         AIAgentLog(

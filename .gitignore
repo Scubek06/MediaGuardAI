@@ -30,6 +30,23 @@ storage/*
 *.log
 *.tmp
 *.bak
+*.sql
+*.dump
+*.db
+*.sqlite
+*.sqlite3
+*.wav
+*.mp3
+*.mp4
+*.mov
+*.avi
+*.pdf
+*.png
+*.jpg
+*.jpeg
+/test_media_workflow.py
+/test_qa.py
+/test_qa_full.py
 
 # OS / IDE
 .DS_Store

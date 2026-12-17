@@ -1,4 +1,4 @@
--r requirements.txt
+# Optional feature-time media, OCR, document, language and durable checkpoint dependencies.
 opencv-python>=4.12,<5
 scenedetect>=0.7,<1
 faster-whisper>=1.1,<2

@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   analyzeContract,
@@ -12,6 +13,7 @@ import {
   uploadContract,
   verifyRights,
   type ContractRecord,
+  type MediaAsset,
 } from '../lib/api'
 import { RightsModulePanel } from './RightsModulePanel'
 
@@ -75,6 +77,29 @@ const contract = {
   created_at: '2026-01-01T00:00:00Z',
 } satisfies ContractRecord
 
+const mediaAsset: MediaAsset = {
+  id: 'media-1',
+  project_id: 'project-1',
+  filename: 'campaign.mp4',
+  file_type: 'mp4',
+  mime_type: 'video/mp4',
+  file_path: 'projects/project-1/campaign.mp4',
+  source_url: null,
+  checksum_sha256: 'checksum',
+  file_size_bytes: 10,
+  confidential: false,
+  status: 'completed',
+  technical_metadata: {},
+  content_profile: {},
+  project_metadata: { title: 'Campaign video' },
+  transcripts: [],
+  scenes: [],
+  similarity_matches: [],
+  audit: { provider: 'local', model: 'test', host: 'localhost', degraded: false },
+  task_id: null,
+  created_at: '2026-01-01T00:00:00Z',
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(listMedia).mockResolvedValue([])
@@ -85,7 +110,7 @@ afterEach(() => cleanup())
 describe('RightsModulePanel contract review', () => {
   it('hides contract review actions from producer-role users', async () => {
     vi.mocked(listContracts).mockResolvedValue([contract])
-    render(<RightsModulePanel projectId="project-1" userRole="producer" />)
+    render(<MemoryRouter><RightsModulePanel projectId="project-1" userRole="producer" /></MemoryRouter>)
 
     await screen.findByText('Sample licence')
     expect(screen.queryByText('Review or correct')).not.toBeInTheDocument()
@@ -109,7 +134,7 @@ describe('RightsModulePanel contract review', () => {
     vi.mocked(listContracts).mockResolvedValueOnce([contract]).mockResolvedValueOnce([updated])
     vi.mocked(confirmContract).mockResolvedValue(updated)
 
-    render(<RightsModulePanel projectId="project-1" userRole="rights_officer" />)
+    render(<MemoryRouter><RightsModulePanel projectId="project-1" userRole="rights_officer" /></MemoryRouter>)
     await screen.findByText('Sample licence')
     fireEvent.click(screen.getByText('Review or correct'))
     fireEvent.change(screen.getByLabelText('Territory'), { target: { value: 'Canada' } })
@@ -135,5 +160,100 @@ describe('RightsModulePanel contract review', () => {
     expect(retryContractKbSync).not.toHaveBeenCalled()
     expect(submitFlagDecision).not.toHaveBeenCalled()
     expect(verifyRights).not.toHaveBeenCalled()
+  })
+
+  it('hides rights decision controls from producer-role users', async () => {
+    vi.mocked(listContracts).mockResolvedValue([])
+    vi.mocked(listVerifications).mockResolvedValue([{
+      request_id: 'request-1',
+      project_id: 'project-1',
+      asset_id: 'asset-1',
+      overall_status: 'potential_conflict',
+      explanation: 'A potential conflict requires review.',
+      confidence: 0.7,
+      decision_support_notice: 'This is decision support, not legal advice.',
+      flags: [{
+        flag_id: 'flag-1',
+        request_id: 'request-1',
+        asset_id: 'asset-1',
+        clause_ids: ['clause-1'],
+        flag_type: 'territory',
+        severity: 'warning',
+        evidence: { document_id: 'contract-1', page: 1, span: 'Worldwide use', media_timestamp: null },
+        explanation: 'Review this territory term.',
+        confidence_note: null,
+        status: 'open',
+        reviewer: null,
+        decision_note: null,
+        decision_time: null,
+        provider: 'local',
+        model: 'test',
+        degraded: false,
+      }],
+      audit: { provider: 'local', model: 'test', host: 'localhost', degraded: false },
+      created_at: '2026-01-01T00:00:00Z',
+    }])
+
+    render(<MemoryRouter><RightsModulePanel projectId="project-1" userRole="producer" /></MemoryRouter>)
+
+    expect(await screen.findByText('A potential conflict requires review.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Confirm flag' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
+    expect(screen.getByText('Reviewer decisions require a rights officer or administrator.')).toBeInTheDocument()
+  })
+
+  it('navigates from a rights flag to its source clause', async () => {
+    vi.mocked(listContracts).mockResolvedValue([contract])
+    vi.mocked(listVerifications).mockResolvedValue([{
+      request_id: 'request-2',
+      project_id: 'project-1',
+      asset_id: 'asset-1',
+      overall_status: 'Potential conflict',
+      explanation: 'A source clause should be reviewed.',
+      confidence: 0.7,
+      decision_support_notice: 'This is decision support, not legal advice.',
+      flags: [{
+        flag_id: 'flag-2',
+        request_id: 'request-2',
+        asset_id: 'asset-1',
+        clause_ids: ['clause-1'],
+        flag_type: 'territory_mismatch',
+        severity: 'medium',
+        evidence: { document_id: 'contract-1', page: 1, span: 'Worldwide use', media_timestamp: null },
+        explanation: 'Check the referenced territory.',
+        confidence_note: null,
+        status: 'open',
+        reviewer: null,
+        decision_note: null,
+        decision_time: null,
+        provider: 'local',
+        model: 'test',
+        degraded: false,
+      }],
+      audit: { provider: 'local', model: 'test', host: 'localhost', degraded: false },
+      created_at: '2026-01-01T00:00:00Z',
+    }])
+
+    render(<MemoryRouter><RightsModulePanel projectId="project-1" userRole="producer" /></MemoryRouter>)
+    fireEvent.click(await screen.findByRole('button', { name: 'View referenced clause · page 1' }))
+
+    expect(document.getElementById('clause-clause-1')).toHaveFocus()
+  })
+
+  it('selects the related media asset passed through project navigation', async () => {
+    vi.mocked(listContracts).mockResolvedValue([])
+    vi.mocked(listMedia).mockResolvedValue([mediaAsset])
+    vi.mocked(listVerifications).mockResolvedValue([])
+
+    render(
+      <MemoryRouter initialEntries={[{
+        pathname: '/projects/project-1/rights',
+        state: { focusAssetId: 'media-1' },
+      }]}>
+        <RightsModulePanel projectId="project-1" userRole="producer" />
+      </MemoryRouter>,
+    )
+
+    await waitFor(() => expect(screen.getByLabelText('Target media asset')).toHaveValue('media-1'))
   })
 })

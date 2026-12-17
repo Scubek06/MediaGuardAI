@@ -23,6 +23,7 @@ import {
   type SystemHealth,
 } from '../lib/api'
 import { useSession } from './useSession'
+import { WorkflowStatus } from './WorkflowStatus'
 
 export interface AppShellContextValue {
   health: SystemHealth | null
@@ -132,6 +133,13 @@ function activityHref(item: RecentActivity): string {
   if (item.kind === 'verification') return `${project}/rights`
   if (item.kind === 'audience') return `${project}/audience`
   if (item.kind === 'report') return `${project}/reports`
+  if (item.kind === 'task') {
+    const type = item.title.toLowerCase()
+    if (type.includes('rights')) return `${project}/rights`
+    if (type.includes('audience')) return `${project}/audience`
+    if (type.includes('report')) return `${project}/reports`
+    if (type.includes('media') || type.includes('process')) return `${project}/media`
+  }
   return project
 }
 
@@ -309,7 +317,7 @@ export function ProjectsPage() {
 
 function ProjectGrid({ projects, ownerId }: { projects: ProjectSummary[]; ownerId?: string }) {
   return <div className="project-grid">{projects.map((project) => <Link className="project-card" to={`/projects/${project.id}`} key={project.id}>
-    <div className="project-card-top"><span className="project-icon"><FolderKanban size={19} /></span><span className={`status-chip status-${project.status.toLowerCase()}`}>{project.status}</span></div>
+    <div className="project-card-top"><span className="project-icon"><FolderKanban size={19} /></span><WorkflowStatus status={project.status} /></div>
     <h4>{project.name}</h4><p>{project.description || 'No description added.'}</p>
     <div className="project-card-meta"><span>{project.media_count} media</span><span>{project.contract_count} contracts</span><span>{project.open_flags_count} open flags</span></div>
     <div className="project-card-footer"><span>Owner: {ownerId && ownerId === project.owner_id ? 'You' : project.owner_id}</span><span>Updated {formatDate(project.updated_at)}</span></div>
@@ -327,7 +335,16 @@ export function ProjectLanding() {
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [retryCount, setRetryCount] = useState(0)
   const [recentActivity, setRecentActivity] = useState<RecentActivity[]>([])
-  const createdProjectName = (location.state as { createdProjectName?: string } | null)?.createdProjectName
+  const routeNotice = location.state as { createdProjectName?: string } | null
+  const createdProjectName = routeNotice?.createdProjectName
+  const workflowStages = project ? [
+    { label: 'Media', suffix: 'media', count: project.media_count },
+    { label: 'Contracts', suffix: 'contracts', count: project.contract_count },
+    { label: 'Rights checks', suffix: 'rights', count: history?.verifications.length ?? null },
+    { label: 'Audience analyses', suffix: 'audience', count: history?.audience_insights.length ?? null },
+    { label: 'Reports', suffix: 'reports', count: history?.reports.length ?? null },
+  ] : []
+  const recordedStages = workflowStages.filter((stage) => stage.count !== null && stage.count > 0).length
 
   useEffect(() => {
     let active = true
@@ -362,8 +379,29 @@ export function ProjectLanding() {
   if (projectLoading || !project) return <ProjectCardsSkeleton />
   return <>
     {createdProjectName && <p className="alert-success created-project-message" role="status">Project “{createdProjectName}” was created.</p>}
-    <div className="project-overview-heading"><div><p className="eyebrow">PROJECT WORKSPACE</p><h2>{project.name}</h2><p className="muted">{project.description || 'No description added.'}</p></div><span className={`status-chip status-${project.status.toLowerCase()}`}>{project.status}</span></div>
+    <div className="project-overview-heading"><div><p className="eyebrow">PROJECT WORKSPACE</p><h2>{project.name}</h2><p className="muted">{project.description || 'No description added.'}</p></div><WorkflowStatus status={project.status} /></div>
     <div className="metric-grid project-metrics"><MetricCard label="Media assets" value={String(project.media_count)} detail="Registered in this project" icon={<Clapperboard />} /><MetricCard label="Contracts" value={String(project.contract_count)} detail="Uploaded for review" icon={<FileText />} /><MetricCard label="Open rights flags" value={String(project.open_flags_count)} detail="Awaiting human review" icon={<ShieldCheck />} /></div>
+    <section className="surface-card workflow-progress">
+      <div className="section-head">
+        <div><p className="eyebrow">WORKFLOW ACTIVITY</p><h3>Records by module</h3></div>
+        <span className="count-badge">
+          {historyState === 'ready'
+            ? `${recordedStages} of ${workflowStages.length} areas have recorded activity`
+            : historyState === 'error'
+              ? 'Some activity data unavailable'
+              : 'Loading activity counts'}
+        </span>
+      </div>
+      <div className="workflow-stage-grid">
+        {workflowStages.map((stage) => (
+          <Link className="workflow-stage" to={`/projects/${projectId}/${stage.suffix}`} key={stage.suffix}>
+            <strong>{stage.label}</strong>
+            <span>{stage.count === null ? 'History unavailable' : `${stage.count} record${stage.count === 1 ? '' : 's'}`}</span>
+          </Link>
+        ))}
+      </div>
+      <p className="muted-copy">Counts reflect records returned by the backend; they do not imply clearance or human approval.</p>
+    </section>
     <section className="surface-card"><div className="section-head"><div><p className="eyebrow">PROJECT MODULES</p><h3>Continue working</h3></div></div><div className="module-link-grid">{moduleLinks.map(({ label, suffix, icon: Icon }) => <Link key={suffix} to={`/projects/${projectId}/${suffix}`} className="module-link-card"><Icon size={21} /><strong>{label}</strong><span>Open workspace <ChevronRight size={15} /></span></Link>)}</div></section>
     <section className="surface-card activity-section"><div className="section-head"><div><p className="eyebrow">PROJECT HISTORY</p><h3>Recent activity</h3></div><span className="count-badge">{history?.tasks.length ?? 0} tasks</span></div>
       {historyState === 'loading' ? <ActivitySkeleton /> : historyState === 'error' ? <RetryPanel title="Project history could not be loaded" message={historyError ?? 'Please retry.'} onRetry={() => setRetryCount((value) => value + 1)} /> : recentActivity.length === 0 ? <EmptyState title="No activity yet" description="Tasks, rights verifications, audience analyses, and reports will appear here as work is completed." /> : <ActivityList items={recentActivity} />}
@@ -395,7 +433,7 @@ function ProviderCard({ health, loading, error, onRetry }: { health: SystemHealt
 }
 
 function StatusBadge({ status }: { status: string }) {
-  return <span className={`status-chip status-${status.toLowerCase()}`}>{humanize(status)}</span>
+  return <WorkflowStatus status={status} />
 }
 
 function humanize(value: string): string {

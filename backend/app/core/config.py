@@ -1,13 +1,27 @@
 """Application configuration loaded via pydantic-settings from environment/.env."""
 
+import json
+import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, ValidationInfo, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# Project root resolution:
+# - Default: C:\MediaGuard_AI_Backend (where this code lives)
+# - Override: Set MEDIAIGUARD_PROJECT_ROOT env var to C:\MediaGuard_AI for main-repo .env
+_PROJECT_ROOT_DEFAULT = Path(__file__).resolve().parents[2]  # C:\MediaGuard_AI_Backend
+
+_project_root_override = os.environ.get("MEDIAGUARD_PROJECT_ROOT")
+if _project_root_override:
+    PROJECT_ROOT = Path(_project_root_override)
+else:
+    PROJECT_ROOT = _PROJECT_ROOT_DEFAULT
+
+# Ensure backend config is always resolved relative to PROJECT_ROOT
+# (providers.yaml etc. stay in the backend subdirectory under whichever root is active)
 
 
 class Settings(BaseSettings):
@@ -35,8 +49,13 @@ class Settings(BaseSettings):
     # Server & CORS
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
-    cors_origins: list[str] = Field(
-        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    cors_origins: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+        ]
     )
     max_upload_size_mb: int = 500
     storage_root: Path = PROJECT_ROOT / "storage"
@@ -92,10 +111,26 @@ class Settings(BaseSettings):
     def parse_cors_origins(cls, value: object) -> list[str]:
         """Accept either a JSON list or comma-separated string from env vars."""
         if isinstance(value, str):
-            return [item.strip() for item in value.split(",") if item.strip()]
-        if isinstance(value, list):
-            return [str(item).strip() for item in value if str(item).strip()]
-        return ["http://localhost:5173"]
+            stripped = value.strip()
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("CORS_ORIGINS JSON value must be a list.")
+                origins = [str(item).strip() for item in parsed if str(item).strip()]
+            else:
+                origins = [item.strip() for item in stripped.split(",") if item.strip()]
+        elif isinstance(value, list):
+            origins = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            origins = [
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "http://localhost:5174",
+                "http://127.0.0.1:5174",
+            ]
+        if "*" in origins:
+            raise ValueError("CORS_ORIGINS cannot contain '*' when credentialed CORS is enabled.")
+        return list(dict.fromkeys(origins))
 
     @property
     def max_upload_size_bytes(self) -> int:

@@ -13,6 +13,9 @@ import {
   type ReferenceAsset,
   type TaskStatus,
 } from '../lib/api'
+import { Link, useLocation } from 'react-router-dom'
+import { WorkflowStatus } from './WorkflowStatus'
+import { useNotifications } from './notificationContext'
 import {
   MEDIA_FILE_EXTENSIONS,
   MAX_MEDIA_UPLOAD_SIZE_MB,
@@ -27,6 +30,9 @@ interface MediaModulePanelProps {
 }
 
 export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps) {
+  const location = useLocation()
+  const { notify } = useNotifications()
+  const requestedAssetId = (location.state as { focusAssetId?: string } | null)?.focusAssetId
   const [assets, setAssets] = useState<MediaAsset[]>([])
   const [references, setReferences] = useState<ReferenceAsset[]>([])
   const [selectedAssetRecord, setSelectedAssetRecord] = useState<MediaAsset | null>(null)
@@ -37,6 +43,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const [loading, setLoading] = useState(false)
   const [detailLoading, setDetailLoading] = useState(false)
   const [operation, setOperation] = useState<'media' | 'reference' | 'processing' | null>(null)
+  const [mediaSearch, setMediaSearch] = useState('')
   const [inventoryError, setInventoryError] = useState<string | null>(null)
   const [inventoryErrorProjectId, setInventoryErrorProjectId] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
@@ -44,8 +51,6 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const [taskStatusError, setTaskStatusError] = useState<string | null>(null)
   const [mediaError, setMediaError] = useState<string | null>(null)
   const [referenceError, setReferenceError] = useState<string | null>(null)
-  const [mediaSuccess, setMediaSuccess] = useState<string | null>(null)
-  const [referenceSuccess, setReferenceSuccess] = useState<string | null>(null)
   const [detailRevision, setDetailRevision] = useState(0)
   const listRequestId = useRef(0)
   const detailRequestId = useRef(0)
@@ -106,7 +111,10 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setReferences(rList)
       setInventoryProjectId(projectId)
       const nextAsset =
-        mList.find((asset) => asset.id === selectedAssetId.current) ?? mList[0] ?? null
+        mList.find((asset) => asset.id === requestedAssetId) ??
+        mList.find((asset) => asset.id === selectedAssetId.current) ??
+        mList[0] ??
+        null
       selectedAssetId.current = nextAsset?.id ?? null
       setSelectedAssetRecord(nextAsset)
       setDetailLoading(Boolean(nextAsset))
@@ -123,7 +131,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     } finally {
       if (requestId === listRequestId.current) setLoading(false)
     }
-  }, [loadTaskStatus, projectId])
+  }, [loadTaskStatus, projectId, requestedAssetId])
 
   useEffect(() => {
     void Promise.resolve().then(refresh)
@@ -200,12 +208,10 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     const validationError = validateMediaSelection(mediaFile, sourceUrl)
     if (validationError) {
       setMediaError(validationError)
-      setMediaSuccess(null)
       return
     }
     setOperation('media')
     setMediaError(null)
-    setMediaSuccess(null)
     setTaskStatus(null)
     setTaskStatusError(null)
     try {
@@ -228,10 +234,11 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       const created = await uploadMedia(fd)
       const assetTitle = created.project_metadata.title ?? created.filename
       if (mediaFile) {
-        setMediaSuccess(`Upload saved for "${assetTitle}". Media analysis is queued.`)
+        notify(`Upload saved for "${assetTitle}". Media analysis is queued.`, 'success')
       } else {
-        setMediaSuccess(
+        notify(
           `URL registered for "${assetTitle}". The backend stored URL metadata only; it did not download or analyze the video.`,
+          'success',
         )
       }
       setTitle('')
@@ -265,19 +272,16 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     e.preventDefault()
     if (!refFile) {
       setReferenceError('Choose a reference image or audio file.')
-      setReferenceSuccess(null)
       return
     }
     const selectedFile = refFile
     const validationError = validateReferenceSelection(selectedFile)
     if (validationError) {
       setReferenceError(validationError)
-      setReferenceSuccess(null)
       return
     }
     setOperation('reference')
     setReferenceError(null)
-    setReferenceSuccess(null)
     try {
       const fd = new FormData()
       fd.append('project_id', projectId)
@@ -287,7 +291,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setRefName('')
       setRefFile(null)
       setRefFileInputKey((key) => key + 1)
-      setReferenceSuccess('Reference asset added. Existing media was not reprocessed.')
+      notify('Reference asset added. Existing media was not reprocessed.', 'success')
       await refresh()
     } catch (err) {
       setReferenceError(err instanceof Error ? err.message : 'Reference upload failed')
@@ -299,7 +303,6 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   async function handleReprocess(assetId: string) {
     setOperation('processing')
     setMediaError(null)
-    setMediaSuccess(null)
     setTaskStatus(null)
     setTaskStatusError(null)
     try {
@@ -315,7 +318,10 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       setSimilarity(null)
       setDetailRevision((revision) => revision + 1)
       await loadTaskStatus(updated)
-      setMediaSuccess(`Reprocessing completed (asset status: ${updated.status}).`)
+      const message =
+        `Processing request returned (asset status: ${updated.status}). ` +
+        `${updated.task_id ? 'Task progress is shown below.' : 'No background task ID was returned.'}`
+      notify(message, updated.status === 'failed' ? 'error' : 'success')
     } catch (err) {
       setMediaError(err instanceof Error ? err.message : 'Processing failed')
     } finally {
@@ -332,6 +338,18 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const currentInventoryError =
     inventoryErrorProjectId === projectId ? inventoryError : null
   const inventoryLoading = loading || (inventoryProjectId !== projectId && !currentInventoryError)
+  const visibleProjectAssets = projectAssets.filter((asset) => {
+    const search = mediaSearch.trim().toLowerCase()
+    if (!search) return true
+    return [
+      asset.project_metadata.title ?? '',
+      asset.filename,
+      asset.file_type,
+      asset.status,
+      ...(asset.project_metadata.territories ?? []),
+      ...(asset.project_metadata.platforms ?? []),
+    ].some((value) => value.toLowerCase().includes(search))
+  })
 
   return (
     <div className="module-stack">
@@ -439,7 +457,6 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
             </div>
           </div>
           {mediaError && <p className="alert-error" role="alert">{mediaError}</p>}
-          {mediaSuccess && <p className="alert-success" role="status">{mediaSuccess}</p>}
           <div className="button-row">
             <button className="primary-button" type="submit" disabled={operation !== null}>
               {operation === 'media'
@@ -482,7 +499,6 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
             </label>
           </div>
           {referenceError && <p className="alert-error" role="alert">{referenceError}</p>}
-          {referenceSuccess && <p className="alert-success" role="status">{referenceSuccess}</p>}
           <div className="button-row">
             <button className="secondary-button" type="submit" disabled={operation !== null}>
               {operation === 'reference' ? 'Adding reference...' : 'Add reference asset'}
@@ -543,9 +559,11 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
         ) : !currentInventoryError && projectAssets.length === 0 ? (
           <p className="empty-state">No media assets uploaded for this project yet.</p>
         ) : projectAssets.length === 0 ? null : (
-          <div className="split-list">
+          <>
+            <label className="search-field"><span className="sr-only">Search project media</span><input type="search" value={mediaSearch} onChange={(event) => setMediaSearch(event.target.value)} placeholder="Search title, filename, type, status, territory, or platform" /></label>
+            {visibleProjectAssets.length === 0 ? <p className="empty-state">No media assets match the current search.</p> : <div className="split-list">
             <div className="item-list">
-              {projectAssets.map((a) => (
+              {visibleProjectAssets.map((a) => (
                 <button
                   type="button"
                   key={a.id}
@@ -563,7 +581,7 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                 >
                   <strong>{a.project_metadata.title || a.filename}</strong>
                   <span>
-                    {a.file_type.toUpperCase()} · Status: {a.status}
+                    {a.file_type.toUpperCase()} · <WorkflowStatus status={a.status} />
                     {a.confidential ? ' · Confidential' : ''}
                     {a.source_url && !a.file_path ? ' · URL registered only' : ''}
                   </span>
@@ -576,9 +594,16 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                 <div className="panel-header">
                   <div>
                     <h4>{selectedAsset.project_metadata.title || selectedAsset.filename}</h4>
-                    <p className="muted-copy">Asset status: <strong>{selectedAsset.status}</strong></p>
+                    <p className="muted-copy">Asset status: <WorkflowStatus status={selectedAsset.status} /></p>
                   </div>
                   <div className="button-row">
+                    <Link
+                      className="text-action"
+                      to={`/projects/${projectId}/rights`}
+                      state={{ focusAssetId: selectedAsset.id }}
+                    >
+                      Verify rights
+                    </Link>
                     {detailLoading && <span className="badge">Loading details...</span>}
                     {operation === 'processing' && <span className="badge">Processing request...</span>}
                     {selectedAsset.file_path && (
@@ -588,7 +613,11 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                         disabled={operation !== null}
                         onClick={() => void handleReprocess(selectedAsset.id)}
                       >
-                        {operation === 'processing' ? 'Processing...' : 'Re-run Module 2'}
+                        {operation === 'processing'
+                          ? 'Processing...'
+                          : taskStatus?.status === 'failed'
+                            ? 'Retry processing'
+                            : 'Re-run Module 2'}
                       </button>
                     )}
                   </div>
@@ -609,20 +638,33 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                     Provider: <strong>{selectedAsset.audit.provider}</strong>
                     {selectedAsset.audit.model ? ` (${selectedAsset.audit.model})` : ''}
                     {selectedAsset.audit.degraded && (
-                      <span className="badge badge-warn">Degraded mode</span>
+                      <WorkflowStatus status="degraded" />
                     )}
                   </p>
                 )}
 
                 {taskStatusAssetId === selectedAsset.id && taskStatus && (
-                  <p
-                    className={taskStatus.status === 'failed' ? 'alert-error' : 'muted-copy'}
+                  <div
+                    className={taskStatus.status === 'failed' ? 'task-status task-status-failed' : 'task-status'}
                     role={taskStatus.status === 'failed' ? 'alert' : 'status'}
                   >
-                    Task status: <strong>{taskStatus.status}</strong>
-                    {taskStatus.status_message ? ` — ${taskStatus.status_message}` : ''}
-                    {taskStatus.error_message ? ` — ${taskStatus.error_message}` : ''}
-                  </p>
+                    <div className="task-status-row">
+                      <span>Task status: <WorkflowStatus status={taskStatus.status} /></span>
+                      <strong>{taskStatus.progress}%</strong>
+                    </div>
+                    <div
+                      className="task-progress"
+                      role="progressbar"
+                      aria-label="Media processing progress"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={taskStatus.progress}
+                    >
+                      <span style={{ width: `${Math.min(100, Math.max(0, taskStatus.progress))}%` }} />
+                    </div>
+                    {taskStatus.status_message && <p>{taskStatus.status_message}</p>}
+                    {taskStatus.error_message && <p>{taskStatus.error_message}</p>}
+                  </div>
                 )}
                 {taskStatusAssetId === selectedAsset.id && taskStatusError && (
                   <p className="alert-error" role="alert">Task status unavailable: {taskStatusError}</p>
@@ -759,7 +801,8 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                 ) : null}
               </div>
             )}
-          </div>
+          </div>}
+          </>
         )}
       </div>
     </div>

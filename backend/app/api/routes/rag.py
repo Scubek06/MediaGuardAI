@@ -24,6 +24,23 @@ from app.schemas.audience_rag_reports import KBIndexRequest, RagChatRequest, Rag
 router = APIRouter(tags=["Module 5: Knowledge Base & RAG"])
 
 
+def _serialize_cited_source(project_id: str, source: dict[str, Any]) -> dict[str, Any]:
+    metadata = source.get("metadata_json")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    return {
+        **source,
+        "project_id": project_id,
+        "source_reference": {
+            "project_id": project_id,
+            "chunk_id": source.get("chunk_id"),
+            "source_type": source.get("source_type"),
+            "source_id": source.get("source_id"),
+            "content_id": source.get("content_id"),
+            "clause_id": metadata.get("clause_id"),
+        },
+    }
+
+
 @router.post(
     "/kb/index",
     status_code=status.HTTP_201_CREATED,
@@ -228,7 +245,16 @@ async def ai_rag_chat(
     task.progress = 100
     task.status_message = "RAG answer generated"
     task.completed_at = datetime.now(UTC)
-    task.result_payload = {"insufficient_evidence": state.get("insufficient_evidence", False)}
+    cited_sources = [
+        _serialize_cited_source(payload.project_id, source)
+        for source in state.get("cited_sources", [])
+    ]
+    task.result_payload = {
+        "insufficient_evidence": state.get("insufficient_evidence", False),
+        "rag_source_ids": [str(source["chunk_id"]) for source in cited_sources],
+        "rag_sources": [source["source_reference"] for source in cited_sources],
+        "degraded": bool(state.get("degraded", False)),
+    }
 
     session.add(
         AIAgentLog(
@@ -262,7 +288,7 @@ async def ai_rag_chat(
         query=payload.query,
         answer=str(state.get("answer", "")),
         insufficient_evidence=bool(state.get("insufficient_evidence", False)),
-        cited_sources=list(state.get("cited_sources", [])),
+        cited_sources=cited_sources,
         recommendations=recs,
         retrieval_audit=retrieval_audit,
         generation_audit={

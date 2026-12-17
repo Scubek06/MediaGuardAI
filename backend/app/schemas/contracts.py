@@ -164,6 +164,7 @@ class FlagEvidence(BaseModel):
     page: int | None = None
     span: str | None = None
     media_timestamp: str | None = None
+    source_timestamp: str | None = None  # For media-level timestamp evidence
 
 
 class VerificationFlag(BaseModel):
@@ -182,6 +183,9 @@ class VerificationFlag(BaseModel):
     decision_time: datetime | None = None
     overall_status: OverallVerificationStatus = "Pending review"
     audit: AuditFields
+    resolved: bool = False
+    resolution_timestamp: datetime | None = None
+    resolution_note: str | None = None
 
 
 class AudienceInsight(BaseModel):

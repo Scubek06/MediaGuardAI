@@ -1,79 +1,131 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { ArrowRight } from 'lucide-react'
+import { Link, useLocation } from 'react-router-dom'
 import {
   downloadReportFile,
   generateReport,
-  getAdminProviders,
   getProjectHistory,
-  listAdminUsers,
+  getReport,
   listReports,
-  overrideAdminProvider,
-  probeAdminProviders,
-  updateAdminUser,
-  type CapabilityHealth,
   type ProjectHistory,
   type ReportItem,
   type SystemHealth,
-  type UserProfile,
-  type UserRole,
 } from '../lib/api'
+import { WorkflowStatus } from './WorkflowStatus'
+import { useNotifications } from './notificationContext'
 
 interface ReportsSystemPanelProps {
   projectId: string
-  user: UserProfile | null
   health: SystemHealth | null
+  healthError: boolean
+  healthLoading: boolean
   onRefreshHealth: () => void
+}
+
+function taskWorkspace(projectId: string, taskType: string): string {
+  const type = taskType.toLowerCase()
+  const suffix = type.includes('rights')
+    ? 'rights'
+    : type.includes('audience')
+      ? 'audience'
+      : type.includes('contract')
+        ? 'contracts'
+        : type.includes('media') || type.includes('process')
+          ? 'media'
+          : type.includes('report')
+            ? 'reports'
+            : null
+  return suffix ? `/projects/${projectId}/${suffix}` : `/projects/${projectId}`
 }
 
 export function ReportsSystemPanel({
   projectId,
-  user,
   health,
+  healthError,
+  healthLoading,
   onRefreshHealth,
 }: ReportsSystemPanelProps) {
+  const location = useLocation()
+  const { notify } = useNotifications()
+  const requestedReportType = (location.state as { reportType?: string } | null)?.reportType
+  const initialReportType = requestedReportType === 'rights' || requestedReportType === 'audience'
+    ? requestedReportType
+    : 'combined'
   const [reports, setReports] = useState<ReportItem[]>([])
   const [history, setHistory] = useState<ProjectHistory | null>(null)
-  const [reportType, setReportType] = useState<'rights' | 'audience' | 'combined'>('combined')
+  const [reportType, setReportType] = useState<'rights' | 'audience' | 'combined'>(initialReportType)
   const [format, setFormat] = useState<'pdf' | 'docx'>('pdf')
   const [title, setTitle] = useState('')
   const [loading, setLoading] = useState(false)
+  const [reportsLoading, setReportsLoading] = useState(true)
+  const [downloadLoadingId, setDownloadLoadingId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [success, setSuccess] = useState<string | null>(null)
-
-  const [adminCaps, setAdminCaps] = useState<CapabilityHealth[]>([])
-  const [adminUsers, setAdminUsers] = useState<UserProfile[]>([])
-  const [probeResults, setProbeResults] = useState<
-    Array<{ capability: string; provider: string; model: string; healthy: boolean; detail: string }>
-  >([])
-  const userRole = user?.role
+  const [reportTypeFilter, setReportTypeFilter] = useState('')
+  const [formatFilter, setFormatFilter] = useState('')
+  const [selectedReport, setSelectedReport] = useState<ReportItem | null>(null)
+  const [reportDetailState, setReportDetailState] = useState<{
+    reportId: string
+    report: ReportItem | null
+    error: string | null
+  } | null>(null)
+  const [reportDetailRetry, setReportDetailRetry] = useState(0)
 
   const refresh = useCallback(async () => {
     setError(null)
+    setReportsLoading(true)
     try {
       const [repList, hist] = await Promise.all([
         listReports(projectId),
         getProjectHistory(projectId),
       ])
       setReports(repList)
+      setSelectedReport((current) => repList.find((report) => report.id === current?.id) ?? repList[0] ?? null)
       setHistory(hist)
-      if (userRole === 'admin') {
-        const [prov, usersRes] = await Promise.all([getAdminProviders(), listAdminUsers()])
-        setAdminCaps(prov.capabilities)
-        setAdminUsers(usersRes.items)
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load reports')
+    } finally {
+      setReportsLoading(false)
     }
-  }, [projectId, userRole])
+  }, [projectId])
 
   useEffect(() => {
     void Promise.resolve().then(refresh)
   }, [refresh])
 
+  const selectedReportId = selectedReport?.id
+  const currentReportDetail = reportDetailState?.reportId === selectedReportId
+    ? reportDetailState
+    : null
+  const reportDetail = currentReportDetail?.report ?? null
+  const reportDetailLoading = Boolean(selectedReportId && !currentReportDetail)
+  const reportDetailError = currentReportDetail?.error ?? null
+
+  useEffect(() => {
+    if (!selectedReportId) return
+    const reportId = selectedReportId
+    let active = true
+    void getReport(reportId).then((detail) => {
+      if (!active) return
+      if (detail.id !== reportId || detail.project_id !== projectId) {
+        throw new Error('Report details did not match the selected project report.')
+      }
+      setReportDetailState({ reportId, report: detail, error: null })
+    }).catch((err: unknown) => {
+      if (active) {
+        setReportDetailState({
+          reportId,
+          report: null,
+          error: err instanceof Error ? err.message : 'Failed to load report details',
+        })
+      }
+    })
+    return () => { active = false }
+  }, [projectId, reportDetailRetry, selectedReportId])
+
   async function handleGenerate(e: FormEvent) {
     e.preventDefault()
     setLoading(true)
     setError(null)
-    setSuccess(null)
     try {
       const rep = await generateReport({
         project_id: projectId,
@@ -81,7 +133,7 @@ export function ReportsSystemPanel({
         format,
         title: title.trim() || undefined,
       })
-      setSuccess(`Generated ${rep.format.toUpperCase()} report "${rep.title}".`)
+      notify(`Generated ${rep.format.toUpperCase()} report "${rep.title}".`, 'success')
       setTitle('')
       await refresh()
     } catch (err) {
@@ -91,44 +143,26 @@ export function ReportsSystemPanel({
     }
   }
 
-  async function handleProbe() {
-    setLoading(true)
+  async function handleDownload(report: ReportItem) {
+    setDownloadLoadingId(report.id)
     setError(null)
     try {
-      const res = await probeAdminProviders()
-      setProbeResults(res.results)
-      onRefreshHealth()
+      await downloadReportFile(
+        report.id,
+        `${report.title.replace(/[<>:"/\\|?*]/g, '_').replace(/\s+/g, '_')}.${report.format}`,
+      )
+      notify(`Download started for "${report.title}".`, 'success')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Provider probe failed')
+      setError(err instanceof Error ? err.message : 'Report download failed')
     } finally {
-      setLoading(false)
+      setDownloadLoadingId(null)
     }
   }
 
-  async function handleToggleProvider(cap: string, providerName: string, currentlyEnabled: boolean) {
-    setLoading(true)
-    try {
-      await overrideAdminProvider(cap, {
-        disable_providers: currentlyEnabled ? [providerName] : [],
-        enable_providers: currentlyEnabled ? [] : [providerName],
-      })
-      await refresh()
-      onRefreshHealth()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Provider override failed')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  async function handleRoleChange(userId: string, role: UserRole) {
-    try {
-      await updateAdminUser(userId, { role })
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Role update failed')
-    }
-  }
+  const visibleReports = reports.filter((report) =>
+    (!reportTypeFilter || report.report_type === reportTypeFilter) &&
+    (!formatFilter || report.format === formatFilter),
+  )
 
   return (
     <div className="module-stack">
@@ -181,43 +215,74 @@ export function ReportsSystemPanel({
         </form>
 
         <div className="panel-card">
-          <p className="eyebrow">STORED REPORTS &amp; AUDIT TRAIL</p>
-          <h3>Available downloads ({reports.length})</h3>
-          {reports.length === 0 ? (
+          <div className="panel-header">
+            <div>
+              <p className="eyebrow">STORED REPORTS &amp; AUDIT TRAIL</p>
+              <h3>Available downloads ({reports.length})</h3>
+            </div>
+            <button className="secondary-button" type="button" disabled={reportsLoading || loading} onClick={() => void refresh()}>
+              {reportsLoading ? 'Refreshing...' : 'Refresh'}
+            </button>
+          </div>
+          {reportsLoading ? (
+            <p className="loading-state" role="status">Loading reports...</p>
+          ) : reports.length === 0 ? (
             <p className="empty-state">No reports generated for this project yet.</p>
           ) : (
-            <ul className="compact-list">
-              {reports.map((rep) => (
-                <li key={rep.id} className="report-row">
-                  <div>
-                    <strong>{rep.title}</strong>
-                    <div className="muted-copy">
-                      {rep.format.toUpperCase()} · {rep.audit.provider}/{rep.audit.model}
-                      {rep.audit.degraded ? ' (degraded)' : ''}
+            <>
+              <div className="inline-fields audience-filters">
+                <label className="field"><span>Report type</span><select value={reportTypeFilter} onChange={(event) => setReportTypeFilter(event.target.value)}><option value="">All types</option><option value="rights">Rights</option><option value="audience">Audience</option><option value="combined">Combined</option></select></label>
+                <label className="field"><span>Format</span><select value={formatFilter} onChange={(event) => setFormatFilter(event.target.value)}><option value="">All formats</option><option value="pdf">PDF</option><option value="docx">DOCX</option></select></label>
+              </div>
+              {visibleReports.length === 0 ? (
+                <p className="empty-state">No reports match the selected filters.</p>
+              ) : (
+                <>
+                  <ul className="compact-list">
+                    {visibleReports.map((rep) => (
+                      <li key={rep.id} className={`report-row ${selectedReport?.id === rep.id ? 'selected' : ''}`}>
+                        <button type="button" className="report-select" onClick={() => setSelectedReport(rep)}><strong>{rep.title}</strong><span className="muted-copy">{rep.report_type} · {rep.format.toUpperCase()}</span></button>
+                        <button type="button" className="secondary-button" disabled={downloadLoadingId !== null} onClick={() => void handleDownload(rep)}>{downloadLoadingId === rep.id ? 'Preparing...' : 'Download'}</button>
+                      </li>
+                    ))}
+                  </ul>
+                  {selectedReport && (
+                    <div className="detail-pane report-detail">
+                      {reportDetailLoading && <p className="loading-state" role="status">Loading report details...</p>}
+                      {reportDetailError && (
+                        <div className="alert-error" role="alert">
+                          <span>{reportDetailError}</span>
+                          <button type="button" className="secondary-button" onClick={() => setReportDetailRetry((value) => value + 1)}>
+                            Retry details
+                          </button>
+                        </div>
+                      )}
+                      <h4>{reportDetail?.title ?? selectedReport.title}</h4>
+                      <p className="muted-copy">
+                        {reportDetail?.report_type ?? selectedReport.report_type} · {(reportDetail?.format ?? selectedReport.format).toUpperCase()} · Created {new Date(reportDetail?.created_at ?? selectedReport.created_at).toLocaleString()}
+                      </p>
+                      <dl className="report-trace">
+                        <div><dt>Report ID</dt><dd><code>{reportDetail?.id ?? selectedReport.id}</code></dd></div>
+                        <div><dt>Project ID</dt><dd><code>{reportDetail?.project_id ?? projectId}</code></dd></div>
+                      </dl>
+                      <p className="muted-copy">
+                        The report API does not include specific source analysis IDs. The summary below is the backend-returned report metadata.
+                      </p>
+                      <p className="muted-copy">Provider: {reportDetail?.audit.provider ?? selectedReport.audit.provider ?? 'Not reported'} / {reportDetail?.audit.model ?? selectedReport.audit.model ?? 'Model not reported'}{(reportDetail?.audit.degraded ?? selectedReport.audit.degraded) && <WorkflowStatus status="degraded" />}</p>
+                      {Object.keys((reportDetail ?? selectedReport).summary_json).length > 0
+                        ? <pre className="report-summary">{JSON.stringify((reportDetail ?? selectedReport).summary_json, null, 2)}</pre>
+                        : <p className="muted-copy">No report summary metadata was returned.</p>}
+                      <Link className="text-action" to={`/projects/${projectId}`}>View originating project <ArrowRight size={15} /></Link>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="secondary-button"
-                    onClick={() =>
-                      void downloadReportFile(
-                        rep.id,
-                        `${rep.title.replace(/\s+/g, '_')}.${rep.format}`,
-                      )
-                    }
-                  >
-                    Download
-                  </button>
-                </li>
-              ))}
-            </ul>
+                  )}
+                </>
+              )}
+            </>
           )}
         </div>
       </div>
 
       {error && <p className="alert-error">{error}</p>}
-      {success && <p className="alert-success">{success}</p>}
-
       {history && (
         <div className="panel-card">
           <p className="eyebrow">PROJECT ANALYSIS HISTORY (FR-M6-10)</p>
@@ -232,18 +297,18 @@ export function ReportsSystemPanel({
                     <th>Task Type</th>
                     <th>Status</th>
                     <th>Progress</th>
-                    <th>Summary</th>
+                    <th>Task ID &amp; summary</th>
                   </tr>
                 </thead>
                 <tbody>
                   {history.tasks.slice(0, 10).map((t) => (
                     <tr key={t.id}>
-                      <td>{t.task_type}</td>
+                      <td><Link to={taskWorkspace(projectId, t.task_type)}>{t.task_type}</Link></td>
                       <td>
-                        <span className="badge">{t.status}</span>
+                          <WorkflowStatus status={t.status} />
                       </td>
                       <td>{t.progress}%</td>
-                      <td>{t.status_message ?? '—'}</td>
+                        <td><code>{t.id}</code>{t.status_message ? <div>{t.status_message}</div> : null}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -264,16 +329,24 @@ export function ReportsSystemPanel({
           </button>
         </div>
 
-        <div className="kv-grid">
-          {(health?.subsystems ?? []).map((sub) => (
+        {healthLoading ? (
+          <p className="loading-state" role="status">Loading subsystem status...</p>
+        ) : healthError || !health ? (
+          <div className="empty-state" role={healthError ? 'alert' : undefined}>
+            <p>Subsystem health is unavailable.</p>
+            <button type="button" className="secondary-button" onClick={onRefreshHealth}>Retry health check</button>
+          </div>
+        ) : (
+          <div className="kv-grid">
+          {health.subsystems.map((sub) => (
             <div key={sub.name}>
               <span>{sub.name}</span>
-              <strong>
-                {sub.status} · {sub.detail}
-              </strong>
+              <WorkflowStatus status={sub.status} />
+              {sub.detail && <p>{sub.detail}</p>}
             </div>
           ))}
-        </div>
+          </div>
+        )}
 
         {(health?.capabilities ?? []).length > 0 && (
           <div className="table-wrap">
@@ -282,7 +355,7 @@ export function ReportsSystemPanel({
                 <tr>
                   <th>Capability</th>
                   <th>Active Provider</th>
-                  <th>Mode</th>
+                  <th>Capability status</th>
                   <th>Chain</th>
                 </tr>
               </thead>
@@ -292,9 +365,7 @@ export function ReportsSystemPanel({
                     <td>{cap.capability}</td>
                     <td>{cap.active_provider ?? 'None configured'}</td>
                     <td>
-                      <span className={`badge ${cap.degraded ? 'badge-warn' : 'badge-sage'}`}>
-                        {cap.degraded ? 'Degraded / Local' : 'Normal'}
-                      </span>
+                      <WorkflowStatus status={cap.degraded ? 'degraded' : cap.active_provider ? 'healthy' : 'unavailable'} />
                     </td>
                     <td>{cap.providers.map((p) => p.name).join(' → ')}</td>
                   </tr>
@@ -305,100 +376,6 @@ export function ReportsSystemPanel({
         )}
       </div>
 
-      {user?.role === 'admin' && (
-        <div className="panel-card">
-          <div className="panel-header">
-            <div>
-              <p className="eyebrow">ADMINISTRATION (FR-G-11, IT-01)</p>
-              <h3>Provider overrides &amp; user RBAC</h3>
-            </div>
-            <button type="button" className="primary-button" onClick={() => void handleProbe()}>
-              Probe all providers (IT-01)
-            </button>
-          </div>
-
-          {probeResults.length > 0 && (
-            <div className="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Capability</th>
-                    <th>Provider</th>
-                    <th>Status</th>
-                    <th>Detail</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {probeResults.map((pr) => (
-                    <tr key={`${pr.capability}-${pr.provider}`}>
-                      <td>{pr.capability}</td>
-                      <td>{pr.provider}</td>
-                      <td>
-                        <span className={`badge ${pr.healthy ? 'badge-sage' : 'badge-warn'}`}>
-                          {pr.healthy ? 'OK' : 'Unavailable'}
-                        </span>
-                      </td>
-                      <td>{pr.detail}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {adminCaps.map((cap) => (
-            <div key={cap.capability} className="admin-cap-block">
-              <h5>{cap.capability}</h5>
-              <div className="chip-row">
-                {cap.providers.map((p) => (
-                  <button
-                    type="button"
-                    key={p.name}
-                    className={`chip-toggle ${p.enabled ? 'on' : 'off'}`}
-                    onClick={() => void handleToggleProvider(cap.capability, p.name, p.enabled)}
-                  >
-                    {p.name} ({p.enabled ? 'enabled' : 'disabled'} · reqs={p.requests_today})
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
-
-          <h5>Platform Users ({adminUsers.length})</h5>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Email</th>
-                  <th>Role</th>
-                  <th>Active</th>
-                </tr>
-              </thead>
-              <tbody>
-                {adminUsers.map((u) => (
-                  <tr key={u.id}>
-                    <td>{u.full_name}</td>
-                    <td>{u.email}</td>
-                    <td>
-                      <select
-                        value={u.role}
-                        onChange={(e) => void handleRoleChange(u.id, e.target.value as UserRole)}
-                      >
-                        <option value="producer">producer</option>
-                        <option value="rights_officer">rights_officer</option>
-                        <option value="audience_analyst">audience_analyst</option>
-                        <option value="admin">admin</option>
-                      </select>
-                    </td>
-                    <td>{u.is_active ? 'Active' : 'Disabled'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

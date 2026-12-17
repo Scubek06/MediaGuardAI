@@ -1,4 +1,4 @@
-"""Project management, summary dashboard, history, and async task polling."""
+﻿"""Project management, summary dashboard, history, and async task polling."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from app.core.security import get_current_user, record_audit_log, verify_project
 from app.db.session import get_db_session
 from app.models.entities import (
     AITask,
+    AudienceHistoricalRecord,
     AudienceInsightRecord,
     ConflictRecord,
     Contract,
@@ -30,10 +31,146 @@ from app.schemas.projects import (
     ProjectHistoryResponse,
     ProjectResponse,
     ProjectSummaryResponse,
+    ProjectUpdateRequest,
     TaskStatusResponse,
 )
 
 router = APIRouter(tags=["Projects & Tasks"])
+
+_PUBLIC_TASK_RESULT_KEYS = {
+    "asset_id",
+    "contract_id",
+    "content_id",
+    "insight_id",
+    "request_id",
+    "report_id",
+    "rag_source_ids",
+    "rag_sources",
+    "insufficient_evidence",
+    "clauses_count",
+    "overall_status",
+    "degraded",
+    "requires_human_review",
+}
+_PUBLIC_RAG_REFERENCE_KEYS = {
+    "project_id",
+    "chunk_id",
+    "source_type",
+    "source_id",
+    "content_id",
+    "clause_id",
+}
+
+
+def _task_traceability(task: AITask) -> dict[str, Any]:
+    """Return stable source IDs and a normalized status without exposing task internals."""
+    inputs = task.input_payload if isinstance(task.input_payload, dict) else {}
+    results = task.result_payload if isinstance(task.result_payload, dict) else {}
+    public_result: dict[str, Any] = {
+        key: results[key] for key in _PUBLIC_TASK_RESULT_KEYS if key in results
+    }
+
+    def first_id(*keys: str) -> str | None:
+        for source in (results, inputs):
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        return None
+
+    source_asset_id = first_id("asset_id", "source_asset_id")
+    contract_id = first_id("contract_id")
+    content_id = first_id("content_id")
+    verification_id = first_id("request_id", "verification_id")
+    analysis_id = first_id("insight_id", "analysis_id")
+    report_id = first_id("report_id")
+    rag_source_ids = results.get("rag_source_ids", [])
+    if not isinstance(rag_source_ids, list):
+        rag_source_ids = []
+    rag_source_ids = [value for value in rag_source_ids if isinstance(value, str)]
+    raw_source_references = results.get("rag_sources", [])
+    source_references = (
+        [
+            {
+                key: value
+                for key, value in reference.items()
+                if key in _PUBLIC_RAG_REFERENCE_KEYS
+                and (value is None or isinstance(value, str))
+            }
+            for reference in raw_source_references
+            if isinstance(reference, dict)
+        ]
+        if isinstance(raw_source_references, list)
+        else []
+    )
+    if "rag_source_ids" in public_result:
+        public_result["rag_source_ids"] = rag_source_ids
+    if "rag_sources" in public_result:
+        public_result["rag_sources"] = source_references
+
+    if task.status in {"failed", "cancelled", "canceled"}:
+        workflow_status = "failed"
+    elif task.status in {"pending", "queued"}:
+        workflow_status = "pending"
+    elif task.status in {"running", "processing"}:
+        workflow_status = "processing"
+    elif results.get("requires_human_review") is True:
+        workflow_status = "requires_human_review"
+    elif results.get("degraded") is True or task.status == "degraded":
+        workflow_status = "degraded"
+    elif task.status in {"completed", "complete", "succeeded"}:
+        workflow_status = "completed"
+    else:
+        workflow_status = task.status
+
+    source_ids = [
+        value
+        for value in (
+            source_asset_id,
+            contract_id,
+            content_id,
+            verification_id,
+            analysis_id,
+            report_id,
+            *rag_source_ids,
+            *(
+                value
+                for reference in source_references
+                for value in (
+                    reference.get("chunk_id"),
+                    reference.get("source_id"),
+                    reference.get("content_id"),
+                    reference.get("clause_id"),
+                )
+                if isinstance(value, str)
+            ),
+        )
+        if value is not None
+    ]
+    for source in (inputs, results):
+        for key in (
+            "source_media_ids",
+            "contract_ids",
+            "rights_verification_ids",
+            "rights_verification_request_ids",
+            "audience_analysis_ids",
+            "rag_source_ids",
+        ):
+            values = source.get(key, [])
+            if isinstance(values, list):
+                source_ids.extend(value for value in values if isinstance(value, str))
+    return {
+        "workflow_status": workflow_status,
+        "result_payload": public_result,
+        "source_asset_id": source_asset_id,
+        "contract_id": contract_id,
+        "content_id": content_id,
+        "verification_id": verification_id,
+        "analysis_id": analysis_id,
+        "report_id": report_id,
+        "source_ids": list(dict.fromkeys(source_ids)),
+        "source_references": source_references,
+    }
 
 
 @router.get(
@@ -119,6 +256,22 @@ async def list_projects(
                 "degraded": latest_insight.degraded,
             }
 
+        # Include latest historical record if available
+        latest_historical = (
+            await session.execute(
+                select(AudienceHistoricalRecord)
+                .where(
+                    AudienceHistoricalRecord.content_id.in_(
+                        select(PublishedContent.id).where(
+                            PublishedContent.project_id == proj.id
+                        )
+                    )
+                )
+                .order_by(AudienceHistoricalRecord.record_date.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
         items.append(
             ProjectSummaryResponse(
                 id=proj.id,
@@ -135,6 +288,20 @@ async def list_projects(
                     latest_ver.overall_status if latest_ver is not None else "Pending review"
                 ),
                 audience_summary=audience_summary,
+                latest_historical=(
+                    {
+                        "dataset_size": latest_historical.dataset_size,
+                        "sentiment_distribution": latest_historical.sentiment_distribution,
+                        "top_topics": latest_historical.topics[:3] if latest_historical else [],
+                        "record_date": (
+                            latest_historical.record_date.isoformat()
+                            if latest_historical
+                            else None
+                        ),
+                    }
+                    if latest_historical
+                    else None
+                ),
             )
         )
 
@@ -185,6 +352,75 @@ async def create_project(
     )
 
 
+@router.patch(
+    "/projects/{project_id}",
+    response_model=ProjectResponse,
+    summary="Update a project's name and description",
+)
+async def update_project(
+    project_id: str,
+    payload: ProjectUpdateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectResponse:
+    """Update a project after ownership verification."""
+    project = await verify_project_access(project_id, current_user, session)
+
+    changed = False
+    if payload.name is not None:
+        project.name = payload.name.strip()
+        changed = True
+    if payload.description is not None:
+        project.description = payload.description.strip() if payload.description else None
+        changed = True
+
+    if changed:
+        await record_audit_log(
+            session,
+            action="project.updated",
+            resource_type="project",
+            resource_id=project.id,
+            user_id=current_user.id,
+            project_id=project.id,
+            details={"updated_fields": list(payload.model_dump(exclude_unset=True).keys())},
+            request=request,
+        )
+
+    await session.commit()
+    await session.refresh(project)
+
+    latest_insight = (
+        await session.execute(
+            select(AudienceInsightRecord)
+            .join(PublishedContent, AudienceInsightRecord.content_id == PublishedContent.id)
+            .where(PublishedContent.project_id == project.id)
+            .order_by(AudienceInsightRecord.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    audience_summary: dict[str, Any] | None = None
+    if latest_insight is not None:
+        audience_summary = {
+            "dataset_size": latest_insight.dataset_size,
+            "sentiment_distribution": latest_insight.sentiment_distribution,
+            "top_topics": latest_insight.topics[:3],
+            "degraded": latest_insight.degraded,
+        }
+
+    return ProjectResponse(
+        id=project.id,
+        name=project.name,
+        description=project.description,
+        owner_id=project.owner_id,
+        status=project.status,
+        created_at=project.created_at,
+        updated_at=project.updated_at,
+        audience_summary=audience_summary,
+    )
+
+
 @router.get(
     "/projects/{project_id}",
     response_model=ProjectSummaryResponse,
@@ -216,6 +452,17 @@ async def get_project(
             .limit(1)
         )
     ).scalar_one_or_none()
+
+    latest_insight = (
+        await session.execute(
+            select(AudienceInsightRecord)
+            .join(PublishedContent, AudienceInsightRecord.content_id == PublishedContent.id)
+            .where(PublishedContent.project_id == project.id)
+            .order_by(AudienceInsightRecord.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
     open_flags = (
         await session.execute(
             select(func.count(ConflictRecord.id))
@@ -227,6 +474,16 @@ async def get_project(
             )
         )
     ).scalar_one()
+
+    audience_summary: dict[str, Any] | None = None
+    if latest_insight is not None:
+        audience_summary = {
+            "dataset_size": latest_insight.dataset_size,
+            "sentiment_distribution": latest_insight.sentiment_distribution,
+            "top_topics": latest_insight.topics[:3],
+            "degraded": latest_insight.degraded,
+        }
+
     return ProjectSummaryResponse(
         id=project.id,
         name=project.name,
@@ -239,7 +496,7 @@ async def get_project(
         contract_count=contract_count,
         open_flags_count=open_flags,
         clearance_status=latest_ver.overall_status if latest_ver else "Pending review",
-        audience_summary=None,
+        audience_summary=audience_summary,
     )
 
 
@@ -316,6 +573,7 @@ async def get_project_history(
                 "status": t.status,
                 "progress": t.progress,
                 "status_message": t.status_message,
+                **_task_traceability(t),
                 "created_at": t.created_at.isoformat(),
             }
             for t in tasks
@@ -349,6 +607,27 @@ async def get_project_history(
                 "title": r.title,
                 "report_type": r.report_type,
                 "format": r.format,
+                "status": "completed",
+                "task_id": (r.summary_json.get("traceability") or {}).get("task_id"),
+                "source_media_ids": (r.summary_json.get("traceability") or {}).get(
+                    "source_media_ids", []
+                ),
+                "contract_ids": (r.summary_json.get("traceability") or {}).get(
+                    "contract_ids", []
+                ),
+                "rights_verification_ids": (r.summary_json.get("traceability") or {}).get(
+                    "rights_verification_ids", []
+                ),
+                "rights_verification_request_ids": (
+                    r.summary_json.get("traceability") or {}
+                ).get("rights_verification_request_ids", []),
+                "audience_analysis_ids": (r.summary_json.get("traceability") or {}).get(
+                    "audience_analysis_ids", []
+                ),
+                "rag_source_ids": (r.summary_json.get("traceability") or {}).get(
+                    "rag_source_ids", []
+                ),
+                "task_ids": (r.summary_json.get("traceability") or {}).get("task_ids", []),
                 "created_at": r.created_at.isoformat(),
             }
             for r in rep_rows
@@ -375,6 +654,7 @@ async def get_task_status(
     ).scalar_one_or_none()
     if proj is not None and current_user.role != "admin" and proj.owner_id != current_user.id:
         raise ForbiddenError("You do not have permission to view this task.")
+    traceability = _task_traceability(task)
     return TaskStatusResponse(
         id=task.id,
         project_id=task.project_id,
@@ -382,7 +662,7 @@ async def get_task_status(
         status=task.status,
         progress=task.progress,
         status_message=task.status_message,
-        result_payload=task.result_payload,
+        **traceability,
         error_message=task.error_message,
         started_at=task.started_at,
         completed_at=task.completed_at,

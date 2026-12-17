@@ -99,11 +99,21 @@ class ReportResponse(BaseModel):
 
     id: str
     project_id: str
+    task_id: str | None = None
+    status: Literal["completed"] = "completed"
     report_type: str
     format: str
     title: str
     file_path: str
     download_url: str
+    source_media_ids: list[str] = Field(default_factory=list)
+    contract_ids: list[str] = Field(default_factory=list)
+    rights_verification_ids: list[str] = Field(default_factory=list)
+    rights_verification_request_ids: list[str] = Field(default_factory=list)
+    audience_analysis_ids: list[str] = Field(default_factory=list)
+    rag_source_ids: list[str] = Field(default_factory=list)
+    rag_sources: list[dict[str, Any]] = Field(default_factory=list)
+    task_ids: list[str] = Field(default_factory=list)
     summary_json: dict[str, Any] = Field(default_factory=dict)
     audit: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
