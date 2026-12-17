@@ -115,7 +115,9 @@ Runtime/build evidence:
 
 ## 11. Final commit hash
 
-Integration commit: `01c4fe2`
+Integration commit: `39ca5fe`
+
+Note: `39ca5fe` is the integration commit after the report hash was amended into the commit.
 
 ## 12. GitHub remote and branch
 
@@ -125,7 +127,7 @@ Integration commit: `01c4fe2`
 
 ## 13. Push verification
 
-Push verification will be recorded after the integration commit is created and pushed. The existing local main commit is preserved and the normal fast-forward push policy is used; no force push is permitted.
+Verified: the normal push succeeded with `e898993..39ca5fe main -> main`. No force push was used. The integration commit is the first publication commit on the repository's existing remote lineage.
 
 ## 14. Mentor-review recommendations
 
