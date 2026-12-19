@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 from ai_engine.document_processing.audience_nlp import parse_uploaded_comments
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.audience import AudienceIntelligenceAgent
+from app.agents.audience import AudienceIntelligenceAgent, AudienceSummaryGenerationError
 from app.api.dependencies import get_app_settings, get_llm_gateway
 from app.core.config import Settings
-from app.core.exceptions import NotFoundError, ServiceUnavailableAppError, ValidationAppError
+from app.core.exceptions import AppError, NotFoundError, ServiceUnavailableAppError, ValidationAppError
 from app.core.gateway.models import AllProvidersExhaustedError
 from app.core.gateway.router import LLMGateway
+from app.core.logging import request_id_ctx_var
 from app.core.security import (
     get_current_user,
     record_audit_log,
@@ -36,26 +41,226 @@ from app.models.entities import (
     User,
 )
 from app.rag.indexer import KBIndexingError, KnowledgeBaseIndexer
-from app.schemas.audience_rag_reports import AudienceInsightResponse
+from app.schemas.audience_rag_reports import AudienceAnalyzeJsonRequest, AudienceInsightResponse
 
 router = APIRouter(tags=["Module 4: Audience Intelligence"])
 logger = logging.getLogger(__name__)
 
-_YOUTUBE_ID_RE = re.compile(
-    r"(?:youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})"
-)
+_SENTIMENTS = ("positive", "neutral", "negative")
+OverallSentiment = Literal["Positive", "Negative", "Neutral", "Mixed"]
+_YOUTUBE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+def _sentiment_metrics(
+    counts: Counter[str],
+) -> tuple[dict[str, int], dict[str, float], OverallSentiment]:
+    sentiment_counts = {label: int(counts.get(label, 0)) for label in _SENTIMENTS}
+    total = sum(sentiment_counts.values())
+    if total:
+        basis_points: dict[str, int] = {}
+        remainders: list[tuple[int, int, str]] = []
+        for order, (label, count) in enumerate(sentiment_counts.items()):
+            points, remainder = divmod(count * 10_000, total)
+            basis_points[label] = points
+            remainders.append((remainder, order, label))
+        for _, _, label in sorted(remainders, key=lambda item: (-item[0], item[1]))[
+            :10_000 - sum(basis_points.values())
+        ]:
+            basis_points[label] += 1
+        percentages = {label: points / 100 for label, points in basis_points.items()}
+    else:
+        percentages = {label: 0.0 for label in _SENTIMENTS}
+    if not total:
+        overall: OverallSentiment = "Neutral"
+    else:
+        highest = max(sentiment_counts.values())
+        leaders = [label for label, count in sentiment_counts.items() if count == highest]
+        if len(leaders) != 1:
+            overall = "Mixed"
+        elif leaders[0] == "positive":
+            overall = "Positive"
+        elif leaders[0] == "negative":
+            overall = "Negative"
+        else:
+            overall = "Neutral"
+    return sentiment_counts, percentages, overall
+
+
+def _validate_inline_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    validated: list[dict[str, Any]] = []
+    issues: list[dict[str, str]] = []
+    for index, comment in enumerate(comments):
+        prefix = f"comments[{index}]"
+        text = comment.get("text", comment.get("comment", comment.get("body")))
+        if not isinstance(text, str) or not text.strip():
+            issues.append({"loc": f"{prefix}.text", "msg": "A non-empty comment text is required."})
+            continue
+        cleaned_text = " ".join(text.split())
+        if len(cleaned_text) > 10_000:
+            issues.append(
+                {"loc": f"{prefix}.text", "msg": "Comment text must be at most 10000 characters."}
+            )
+            continue
+
+        raw_id = comment.get("id", comment.get("comment_id"))
+        if raw_id is not None and not isinstance(raw_id, (str, int)):
+            issues.append({"loc": f"{prefix}.id", "msg": "Comment id must be a string or integer."})
+            continue
+        comment_id = str(raw_id).strip() if raw_id is not None else ""
+        if len(comment_id) > 255:
+            issues.append(
+                {"loc": f"{prefix}.id", "msg": "Comment id must be at most 255 characters."}
+            )
+            continue
+
+        raw_likes = comment.get("likes", comment.get("like_count", 0))
+        if isinstance(raw_likes, bool):
+            issues.append(
+                {"loc": f"{prefix}.likes", "msg": "Likes must be a non-negative integer."}
+            )
+            continue
+        try:
+            likes = int(raw_likes or 0)
+        except (TypeError, ValueError, OverflowError):
+            issues.append(
+                {"loc": f"{prefix}.likes", "msg": "Likes must be a non-negative integer."}
+            )
+            continue
+        if (
+            likes < 0
+            or likes > 2_147_483_647
+            or (isinstance(raw_likes, float) and not raw_likes.is_integer())
+        ):
+            issues.append(
+                {"loc": f"{prefix}.likes", "msg": "Likes must be a non-negative integer."}
+            )
+            continue
+
+        timestamp = comment.get("timestamp", comment.get("published_at"))
+        if timestamp is not None:
+            if not isinstance(timestamp, str) or not timestamp.strip():
+                issues.append(
+                    {
+                        "loc": f"{prefix}.timestamp",
+                        "msg": "Timestamp must be an ISO date/time string.",
+                    }
+                )
+                continue
+            try:
+                datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+            except ValueError:
+                issues.append(
+                    {
+                        "loc": f"{prefix}.timestamp",
+                        "msg": "Timestamp must be an ISO date/time string.",
+                    }
+                )
+                continue
+
+        author = comment.get("author")
+        if author is not None and (
+            not isinstance(author, str) or len(author) > 512
+        ):
+            issues.append(
+                {
+                    "loc": f"{prefix}.author",
+                    "msg": "Author must be a string of at most 512 characters.",
+                }
+            )
+            continue
+
+        validated.append(
+            {
+                "id": comment_id or None,
+                "text": cleaned_text,
+                "timestamp": timestamp,
+                "likes": likes,
+                "author": author,
+            }
+        )
+
+    if issues:
+        raise ValidationAppError("Inline comments failed validation.", details=issues)
+    if not validated:
+        raise ValidationAppError("Provide at least one non-empty inline comment.")
+    return validated
 
 
 def _extract_youtube_id(url_or_id: str) -> str:
     cleaned = url_or_id.strip()
-    match = _YOUTUBE_ID_RE.search(cleaned)
-    if match:
-        return match.group(1)
-    if re.fullmatch(r"[A-Za-z0-9_-]{11}", cleaned):
+    if _YOUTUBE_ID_PATTERN.fullmatch(cleaned):
         return cleaned
+    candidate = cleaned if "://" in cleaned else f"//{cleaned}"
+    parsed = urlsplit(candidate)
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    allowed_hosts = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
+    if (parsed.scheme and parsed.scheme.casefold() not in {"http", "https"}) or host not in allowed_hosts:
+        raise ValidationAppError("Enter a valid YouTube video URL or 11-character video ID.")
+
+    video_id = ""
+    if host == "youtu.be":
+        video_id = parsed.path.strip("/").split("/", 1)[0]
+    elif parsed.path == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    else:
+        parts = [part for part in parsed.path.split("/") if part]
+        if len(parts) == 2 and parts[0] in {"shorts", "embed", "live", "v"}:
+            video_id = parts[1]
+    if _YOUTUBE_ID_PATTERN.fullmatch(video_id):
+        return video_id
     raise ValidationAppError(
-        "Invalid YouTube URL or 11-character video ID.",
-        details={"input": url_or_id},
+        "Enter a valid YouTube video URL or 11-character video ID."
+    )
+
+
+def _youtube_provider_error(exc: Exception, video_id: str) -> AppError:
+    reasons = (
+        exc.details.get("reasons", [])
+        if isinstance(exc, AllProvidersExhaustedError) and isinstance(exc.details, dict)
+        else []
+    )
+    reason_text = " ".join(str(reason) for reason in reasons).casefold()
+    common = {"provider": "youtube", "video_id": video_id}
+    if "quota" in reason_text:
+        return AppError(
+            "YouTube API quota is exhausted. Try again after quota reset or use a CSV/JSON export.",
+            error_code="YOUTUBE_QUOTA_EXCEEDED",
+            status_code=429,
+            details=common,
+        )
+    if "comments are disabled" in reason_text:
+        return AppError(
+            "Comments are disabled for this video.",
+            error_code="YOUTUBE_COMMENTS_DISABLED",
+            status_code=422,
+            details=common,
+        )
+    if "api key is invalid" in reason_text or "not configured" in reason_text:
+        return AppError(
+            "YouTube API configuration is invalid or incomplete. Check the YouTube Data API v3 key and enable the API.",
+            error_code="YOUTUBE_CONFIGURATION_ERROR",
+            status_code=503,
+            details=common,
+        )
+    if "not found or is private" in reason_text:
+        return AppError(
+            "This video is unavailable or private.",
+            error_code="YOUTUBE_VIDEO_UNAVAILABLE",
+            status_code=404,
+            details=common,
+        )
+    if "timed out" in reason_text or "time budget" in reason_text:
+        return AppError(
+            "YouTube comment retrieval timed out. Retry with fewer comments or use a CSV/JSON export.",
+            error_code="YOUTUBE_TIMEOUT",
+            status_code=504,
+            details=common,
+        )
+    return AppError(
+        "YouTube comments could not be retrieved. Check video visibility and try again.",
+        error_code="YOUTUBE_UNAVAILABLE",
+        status_code=503,
+        details=common,
     )
 
 
@@ -64,6 +269,19 @@ async def _serialize_audience(
     content: PublishedContent,
     insight: AudienceInsightRecord,
 ) -> AudienceInsightResponse:
+    sentiment_rows = (
+        await session.execute(
+            select(AudienceComment.sentiment, AudienceComment.is_spam, AudienceComment.is_duplicate)
+            .where(AudienceComment.content_id == content.id)
+        )
+    ).all()
+    counts = Counter(
+        str(sentiment)
+        for sentiment, is_spam, is_duplicate in sentiment_rows
+        if not is_spam and not is_duplicate and sentiment in _SENTIMENTS
+    )
+    sentiment_counts, sentiment_percentages, overall_sentiment = _sentiment_metrics(counts)
+
     comments = (
         (
             await session.execute(
@@ -76,6 +294,16 @@ async def _serialize_audience(
         .scalars()
         .all()
     )
+    stored_report = (content.metadata_json or {}).get("audience_report", {})
+    if not isinstance(stored_report, dict):
+        stored_report = {}
+    retrieved_comment_count = (
+        await session.execute(
+            select(EngagementMetric.comments_count)
+            .where(EngagementMetric.content_id == content.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
     return AudienceInsightResponse(
         content_id=content.id,
         insight_id=insight.id,
@@ -85,9 +313,26 @@ async def _serialize_audience(
         title=content.title,
         source=insight.source,
         period=insight.period,
-        dataset_size=insight.dataset_size,
-        sentiment_distribution=insight.sentiment_distribution,
+        dataset_size=sum(sentiment_counts.values()),
+        total_comments=sum(sentiment_counts.values()),
+        retrieved_comment_count=int(retrieved_comment_count or 0),
+        sentiment_distribution=sentiment_percentages,
+        sentiment_counts=sentiment_counts,
+        sentiment_percentages=sentiment_percentages,
+        positive_count=sentiment_counts["positive"],
+        neutral_count=sentiment_counts["neutral"],
+        negative_count=sentiment_counts["negative"],
+        positive_percentage=sentiment_percentages["positive"],
+        neutral_percentage=sentiment_percentages["neutral"],
+        negative_percentage=sentiment_percentages["negative"],
+        overall_sentiment=overall_sentiment,
         topics=insight.topics,
+        positive_themes=list(stored_report.get("positive_themes", [])),
+        negative_themes=list(stored_report.get("negative_themes", [])),
+        trending_topics=list(stored_report.get("trending_topics", insight.topics)),
+        common_questions=list(stored_report.get("common_questions", [])),
+        audience_interests=list(stored_report.get("audience_interests", [])),
+        recommendations=list(stored_report.get("recommendations", insight.suggestions)),
         aspects=insight.aspects,
         trend=insight.trend,
         complaints=insight.complaints,
@@ -146,15 +391,39 @@ async def analyze_audience(
     comments_inline: list[dict[str, Any]] = []
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
-        body = await request.json()
-        project_id = body.get("project_id")
-        title = body.get("title")
-        source = body.get("source", "youtube")
-        youtube_url_or_id = body.get("youtube_url_or_id")
-        asset_id = body.get("asset_id")
-        period = body.get("period", "recent")
-        max_results = int(body.get("max_results", 100))
-        comments_inline = list(body.get("comments", []))
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise ValidationAppError("Request body must contain valid JSON.") from exc
+        if not isinstance(body, dict):
+            raise ValidationAppError("Request body must be a JSON object.")
+        try:
+            payload = AudienceAnalyzeJsonRequest.model_validate(body)
+        except ValidationError as exc:
+            errors = [
+                {
+                    "loc": ".".join(str(part) for part in error["loc"]),
+                    "msg": error["msg"],
+                }
+                for error in exc.errors()
+            ]
+            raise ValidationAppError("Invalid audience analysis request.", details=errors) from exc
+        project_id = payload.project_id.strip()
+        title = payload.title
+        source = body.get("source") or (
+            "inline"
+            if "comments" in body and payload.comments and not payload.youtube_url_or_id
+            else "youtube"
+        )
+        youtube_url_or_id = payload.youtube_url_or_id
+        asset_id = payload.asset_id
+        period = payload.period
+        max_results = payload.max_results
+        comments_inline = payload.comments
+        if "comments" in body and not comments_inline and not youtube_url_or_id:
+            raise ValidationAppError("Provide at least one non-empty inline comment.")
+        if comments_inline:
+            comments_inline = _validate_inline_comments(comments_inline)
 
     if not project_id:
         raise ValidationAppError("project_id is required.")
@@ -173,9 +442,14 @@ async def analyze_audience(
         if not raw_bytes:
             raise ValidationAppError("Uploaded audience comment file is empty.")
         fname = file.filename or "comments.csv"
-        raw_comments = parse_uploaded_comments(
-            raw_bytes, filename=fname, content_id=ext_id, source=resolved_source
-        )
+        try:
+            raw_comments = parse_uploaded_comments(
+                raw_bytes, filename=fname, content_id=ext_id, source=resolved_source
+            )
+        except (ValueError, UnicodeError) as exc:
+            raise ValidationAppError(
+                "The uploaded CSV/JSON file is invalid. Check its format and comment fields."
+            ) from exc
         platform = "csv" if fname.lower().endswith(".csv") else "json"
         resolved_source = platform
         title = title or fname
@@ -189,28 +463,53 @@ async def analyze_audience(
         platform = "youtube"
         resolved_source = "youtube"
         source_url = f"https://www.youtube.com/watch?v={video_id}"
-        try:
-            yt_comments = await gateway.fetch_youtube(
-                video_id=video_id, action="comments", max_results=max_results
+        if not settings.youtube_api_key.strip():
+            raise AppError(
+                "YouTube comment import is not configured. Set YOUTUBE_API_KEY on the backend.",
+                error_code="YOUTUBE_NOT_CONFIGURED",
+                status_code=503,
+                details={"provider": "youtube"},
             )
-            raw_comments = list(yt_comments.data.get("comments", []))
-            try:
-                yt_meta = await gateway.fetch_youtube(video_id=video_id, action="metadata")
-                snip = yt_meta.data.get("snippet", {})
-                stats = yt_meta.data.get("statistics", {})
+        comments_result, metadata_result = await asyncio.gather(
+            gateway.fetch_youtube(
+                video_id=video_id, action="comments", max_results=max_results
+            ),
+            gateway.fetch_youtube(video_id=video_id, action="metadata"),
+            return_exceptions=True,
+        )
+        if isinstance(comments_result, Exception):
+            translated = _youtube_provider_error(comments_result, video_id)
+            logger.warning(
+                "YouTube comment retrieval failed request_id=%s video_id=%s error_code=%s",
+                request_id_ctx_var.get("-"),
+                video_id,
+                translated.error_code,
+            )
+            raise translated from comments_result
+        raw_comments = list(comments_result.data.get("comments", []))
+        if isinstance(metadata_result, Exception):
+            logger.warning(
+                "YouTube metadata unavailable request_id=%s video_id=%s exception_type=%s",
+                request_id_ctx_var.get("-"),
+                video_id,
+                type(metadata_result).__name__,
+            )
+        else:
+            snip = metadata_result.data.get("snippet", {})
+            stats = metadata_result.data.get("statistics", {})
+            if isinstance(snip, dict):
                 title = title or snip.get("title") or f"YouTube {video_id}"
-                eng_views = int(stats.get("viewCount", 0))
-                eng_likes = int(stats.get("likeCount", 0))
-            except Exception:
-                title = title or f"YouTube {video_id}"
-        except AllProvidersExhaustedError as exc:
-            reasons = exc.details.get("reasons", []) if isinstance(exc.details, dict) else []
-            detail_msg = "; ".join(str(r) for r in reasons) or exc.message
-            raise ServiceUnavailableAppError(
-                f"Platform audience data unavailable: {detail_msg}. "
-                "Upload a CSV or JSON comment export as an offline fallback.",
-                details={"video_id": video_id, "reasons": reasons},
-            ) from exc
+            if isinstance(stats, dict):
+                try:
+                    eng_views = int(stats.get("viewCount", 0))
+                    eng_likes = int(stats.get("likeCount", 0))
+                except (TypeError, ValueError, OverflowError):
+                    logger.warning(
+                        "YouTube engagement metadata was malformed request_id=%s video_id=%s",
+                        request_id_ctx_var.get("-"),
+                        video_id,
+                    )
+        title = title or f"YouTube {video_id}"
     else:
         raise ValidationAppError(
             "Provide a CSV/JSON file upload, inline comments, or a YouTube URL/video ID."
@@ -250,15 +549,40 @@ async def analyze_audience(
     await session.flush()
 
     agent = AudienceIntelligenceAgent(gateway=gateway, settings=settings)
-    state = await agent.run(
-        task_id=task.id,
-        content_id=content.id,
-        source=resolved_source,
-        period=period,
-        raw_comments=raw_comments,
-    )
+    try:
+        state = await asyncio.wait_for(
+            agent.run(
+                task_id=task.id,
+                content_id=content.id,
+                source=resolved_source,
+                period=period,
+                raw_comments=raw_comments,
+            ),
+            timeout=60.0,
+        )
+    except TimeoutError as exc:
+        logger.warning(
+            "Audience analysis timed out request_id=%s project_id=%s",
+            request_id_ctx_var.get("-"),
+            project_id,
+        )
+        raise ServiceUnavailableAppError(
+            "Audience analysis timed out before it could finish. Retry with fewer comments or use CSV/JSON import.",
+            details={"stage": "analysis", "retryable": True},
+        ) from exc
+    except AudienceSummaryGenerationError as exc:
+        raise ServiceUnavailableAppError(
+            "Audience narrative generation failed; no analysis was saved.",
+            details={"stage": "narrative_generation", "analysis_saved": False},
+        ) from exc
 
+    persisted_sentiments: Counter[str] = Counter()
     for c in state.get("normalized_comments", []):
+        sentiment = str(c["sentiment"])
+        is_spam = bool(c["is_spam"])
+        is_duplicate = bool(c["is_duplicate"])
+        if not is_spam and not is_duplicate and sentiment in _SENTIMENTS:
+            persisted_sentiments[sentiment] += 1
         session.add(
             AudienceComment(
                 content_id=content.id,
@@ -266,22 +590,23 @@ async def analyze_audience(
                 author_hash=c.get("author_hash"),
                 text=str(c["text"]),
                 language=str(c["language"]),
-                sentiment=str(c["sentiment"]),
+                sentiment=sentiment,
                 sentiment_score=float(c["sentiment_score"]),
                 likes=int(c["likes"]),
-                is_spam=bool(c["is_spam"]),
-                is_duplicate=bool(c["is_duplicate"]),
+                is_spam=is_spam,
+                is_duplicate=is_duplicate,
                 source=str(c["source"]),
                 commented_at=datetime.fromisoformat(str(c["timestamp"])),
             )
         )
 
+    sentiment_counts, sentiment_percentages, _ = _sentiment_metrics(persisted_sentiments)
     insight = AudienceInsightRecord(
         content_id=content.id,
         source=resolved_source,
         period=period,
-        dataset_size=int(state.get("dataset_size", 0)),
-        sentiment_distribution=dict(state.get("sentiment_distribution", {})),
+        dataset_size=sum(sentiment_counts.values()),
+        sentiment_distribution=sentiment_percentages,
         topics=list(state.get("topics", [])),
         aspects=list(state.get("aspects", [])),
         trend=list(state.get("trend", [])),
@@ -297,6 +622,17 @@ async def analyze_audience(
         degraded=bool(state.get("degraded", False)),
         fallback_events=list(state.get("fallback_events", [])),
     )
+    content.metadata_json = {
+        **(content.metadata_json or {}),
+        "audience_report": {
+            "positive_themes": list(state.get("positive_themes", [])),
+            "negative_themes": list(state.get("negative_themes", [])),
+            "trending_topics": list(state.get("trending_topics", state.get("topics", []))),
+            "common_questions": list(state.get("common_questions", [])),
+            "audience_interests": list(state.get("audience_interests", [])),
+            "recommendations": list(state.get("recommendations", state.get("suggestions", []))),
+        },
+    }
     session.add(insight)
     await session.flush()
 

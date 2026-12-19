@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, TypedDict
 
 from ai_engine.document_processing.audio import AudioExtractor
 from ai_engine.document_processing.media_meta import TechnicalMetadataExtractor
 from ai_engine.document_processing.video_ocr import SimilarityService, VideoFrameProcessor
-from ai_engine.prompts.templates import MEDIA_PROFILE_SYSTEM_PROMPT, wrap_untrusted_content
+from ai_engine.prompts.templates import wrap_untrusted_content
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
@@ -29,6 +31,20 @@ from app.schemas.contracts import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+MEDIA_CONTENT_SUMMARY_SYSTEM_PROMPT = """
+You summarize uploaded media content for a media metadata interface.
+Produce 2-5 factual sentences grounded only in the supplied visual input.
+Describe observable scenes, objects, actions, and composition.
+For videos, explicitly acknowledge that only sampled frames are available and do not describe
+anything as known outside those frames.
+Do not identify or infer people. Do not infer age, health, ethnicity, religion, politics,
+sexuality, or any other sensitive personal trait.
+Mention visible text only when it is legible and reliable.
+Do not discuss rights, copyright, licensing, clearance, policies, contracts, or legality.
+Return JSON only with keys: summary (string) and detected_elements (list).
+"""
 
 
 class _DetectedElementLLM(BaseModel):
@@ -71,6 +87,7 @@ class MediaWorkflowState(TypedDict, total=False):
     degraded: bool
     confidence_note: str | None
     fallback_events: list[dict[str, Any]]
+    validation_error: str
 
 
 class MediaAnalysisAgent:
@@ -127,16 +144,33 @@ class MediaAnalysisAgent:
             "fallback_events": [],
         }
 
-        async with get_graph_checkpointer(self.settings) as checkpointer:
-            compiled = graph_builder.compile(checkpointer=checkpointer)
-            raw_result = await compiled.ainvoke(
-                initial_state,
-                config={"configurable": {"thread_id": f"media-{task_id}"}},
-            )
-            return dict(raw_result)  # type: ignore[return-value]
+        try:
+            async with get_graph_checkpointer(self.settings) as checkpointer:
+                compiled = graph_builder.compile(checkpointer=checkpointer)
+                raw_result = await compiled.ainvoke(
+                    initial_state,
+                    config={"configurable": {"thread_id": f"media-{task_id}"}},
+                )
+                return dict(raw_result)  # type: ignore[return-value]
+        finally:
+            try:
+                shutil.rmtree(frames_dir, ignore_errors=True)
+                shutil.rmtree(audio_dir, ignore_errors=True)
+            except Exception:
+                pass
 
     async def _node_extract_metadata(self, state: MediaWorkflowState) -> dict[str, Any]:
         file_path = Path(state["file_path"])
+        if not file_path.exists():
+            if state["file_type"] in ("image", "video"):
+                return {
+                    "technical_metadata": TechnicalMetadata().model_dump(mode="json"),
+                    "validation_error": (
+                        "Uploaded media file is missing or was provided as a URL "
+                        "without a downloaded upload."
+                    ),
+                }
+            return {"technical_metadata": TechnicalMetadata().model_dump(mode="json")}
         tech: TechnicalMetadata = (
             self.meta_extractor.extract(file_path, state["file_type"])
             if file_path.exists()
@@ -314,6 +348,37 @@ class MediaAnalysisAgent:
 
         return {"similarity_matches": matches}
 
+    @staticmethod
+    def _prepare_vision_inputs(
+        source_paths: list[Path],
+        frames_dir: Path,
+        max_dimension: int = 2048,
+    ) -> list[Path]:
+        """Resize/re-encode provider inputs so vision calls have bounded dimensions."""
+        prepared: list[Path] = []
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from PIL import Image
+
+            for idx, source in enumerate(source_paths[:3]):
+                if not source.exists():
+                    continue
+                with Image.open(source) as img:
+                    img.load()
+                    if img.width > max_dimension or img.height > max_dimension:
+                        img.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    target = frames_dir / f".vision-input-{idx}-{uuid.uuid4().hex[:8]}.jpg"
+                    img.save(target, format="JPEG", quality=85, optimize=True)
+                    prepared.append(target)
+        except Exception:
+            for path in prepared:
+                with suppress(Exception):
+                    path.unlink(missing_ok=True)
+            raise
+        return prepared
+
     async def _node_synthesize_inventory(self, state: MediaWorkflowState) -> dict[str, Any]:
         transcript_text = "\n".join(
             f"[{s['start']:.1f}s-{s['end']:.1f}s] {s['text']}"
@@ -327,21 +392,34 @@ class MediaAnalysisAgent:
         sim_matches = state.get("similarity_matches", [])
         fallbacks = [FallbackEvent.model_validate(f) for f in state.get("fallback_events", [])]
 
-        image_paths = [
-            Path(s["frame_path"])
-            for s in state.get("scenes", [])[:3]
-            if s.get("frame_path") and Path(str(s["frame_path"])).exists()
-        ]
+        file_type = state["file_type"]
+        is_visual = file_type in ("image", "video")
+        scenes = [dict(s) for s in state.get("scenes", [])]
+        if file_type == "image":
+            image_paths = [
+                Path(state["file_path"])
+            ] if Path(state["file_path"]).exists() else []
+        else:
+            image_paths = [
+                Path(str(s["frame_path"]))
+                for s in scenes[:3]
+                if s.get("frame_path") and Path(str(s["frame_path"])).exists()
+            ]
 
-        provider = "local"
-        model = "deterministic-media-analyzer"
-        host = "localhost"
-        degraded = bool(
-            state.get("transcript_degraded", False) or state.get("ocr_degraded", False)
+        sampled_notice = (
+            f"Video summary uses {len(image_paths)} sampled frame"
+            f"{'' if len(image_paths) == 1 else 's'}; it is not a full-video transcript."
+            if file_type == "video"
+            else None
         )
+
+        provider = "none"
+        model = "none"
+        host = "localhost"
+        degraded = bool(state.get("transcript_degraded", False) or state.get("ocr_degraded", False))
         confidence_note = None
         detected_assets: list[DetectedMediaAsset] = []
-        summary = f"Analyzed {state['file_type']} asset '{state['title']}'."
+        summary = ""
 
         prompt_input = wrap_untrusted_content(
             f"Title: {state['title']}\nFile type: {state['file_type']}\n"
@@ -351,27 +429,67 @@ class MediaAnalysisAgent:
             source_label="media_evidence",
         )
         user_prompt = (
-            "Analyze the media evidence below and return JSON with keys: "
-            "'summary' (string) and 'detected_elements' (list of objects with keys "
+            "Create a 2-5 sentence factual content summary grounded in the supplied visual input. "
+            "For a video, state that the summary is based only on sampled frames. "
+            "Do not identify people or infer sensitive traits; include visible text only "
+            "when reliable. "
+            "Do not make rights, copyright, license, policy, or legal conclusions. "
+            "Return JSON with keys 'summary' (string) and 'detected_elements' "
+            "(list of objects with keys "
             "asset_type [music|footage|logo|person|artwork|text], timestamp_range, "
             "description, source_module [transcript|frame|scene], confidence [0..1]).\n\n"
             f"{prompt_input}"
         )
 
+        vision_requested = is_visual
+        vision_paths: list[Path] = []
+        summary_status = "failed" if is_visual else "completed"
         try:
+            if vision_requested:
+                if state.get("validation_error"):
+                    raise ValueError(str(state["validation_error"]))
+                if not image_paths:
+                    raise ValueError("No readable image or sampled video frame was available.")
+                vision_paths = self._prepare_vision_inputs(
+                    image_paths,
+                    Path(state["frames_dir"]),
+                )
+                if not vision_paths:
+                    raise ValueError("No readable image or sampled video frame could be prepared.")
+
             llm_res = await self.gateway.generate_json(
-                system_prompt=MEDIA_PROFILE_SYSTEM_PROMPT,
+                system_prompt=MEDIA_CONTENT_SUMMARY_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
                 schema_model=_MediaProfileLLMOutput,
                 confidential=state.get("confidential", False),
-                image_paths=image_paths,
+                image_paths=vision_paths if vision_requested else None,
             )
-            parsed: _MediaProfileLLMOutput = llm_res.data
-            summary = parsed.summary
+            if vision_requested:
+                provider_name = str(llm_res.provider).strip().lower()
+                if provider_name != "gemini":
+                    raise ValueError(
+                        "A vision-capable provider was not used; "
+                        "text-only provider responses are not accepted."
+                    )
+                if bool(llm_res.degraded):
+                    raise ValueError("Vision provider returned a degraded response.")
+
+            raw_data = llm_res.data
+            parsed = (
+                raw_data
+                if isinstance(raw_data, _MediaProfileLLMOutput)
+                else _MediaProfileLLMOutput.model_validate(raw_data)
+            )
+            if not isinstance(parsed.summary, str) or not parsed.summary.strip():
+                raise ValueError("Vision provider returned an empty or invalid summary.")
+
+            summary = parsed.summary.strip()
+            if is_visual:
+                summary_status = "completed"
             provider = llm_res.provider
             model = llm_res.model
             host = llm_res.host
-            degraded = degraded or llm_res.degraded
+            degraded = degraded or bool(llm_res.degraded)
             confidence_note = llm_res.confidence_note
             fallbacks.extend(llm_res.fallback_events)
             for elem in parsed.detected_elements:
@@ -386,31 +504,26 @@ class MediaAnalysisAgent:
                     )
                 )
         except Exception:
-            # Offline/degraded deterministic baseline inventory (FR-M2-05)
             degraded = True
-            confidence_note = "Generated locally without hosted LLM (degraded mode)."
-
-        # Ensure primary media, OCR text, and similarity matches are always represented
-        if not detected_assets:
-            primary_type: AssetType = (
-                "footage"
-                if state["file_type"] == "video"
-                else ("music" if state["file_type"] == "audio" else "artwork")
-            )
-            detected_assets.append(
-                DetectedMediaAsset(
-                    asset_id=f"elem-{uuid.uuid4().hex[:8]}",
-                    asset_type=primary_type,
-                    timestamp_range="0.0s-end",
-                    description=(
-                        f"Primary {state['file_type']} content '{state['title']}' "
-                        "(ownership unverified; requires clearance review)"
-                    ),
-                    source_module="frame" if state["file_type"] != "audio" else "transcript",
-                    confidence=0.8,
+            if is_visual:
+                summary = "Media summary unavailable (degraded): vision processing failed."
+                confidence_note = (
+                    "Vision provider response was unavailable or invalid; "
+                    "no summary was fabricated."
                 )
-            )
-        if ocr_text.strip():
+                provider = "none"
+                model = "none"
+                host = "localhost"
+            else:
+                summary = f"Analyzed {file_type} asset '{state['title']}'."
+                confidence_note = "Generated locally without hosted LLM (degraded mode)."
+
+        for temp_path in vision_paths:
+            with suppress(Exception):
+                temp_path.unlink(missing_ok=True)
+
+        # OCR and similarity are evidence fields, but never a substitute for visual success.
+        if ocr_text.strip() and (not is_visual or not degraded):
             detected_assets.append(
                 DetectedMediaAsset(
                     asset_id=f"elem-{uuid.uuid4().hex[:8]}",
@@ -432,6 +545,13 @@ class MediaAnalysisAgent:
                 for m in sim_matches
             ]
 
+        if file_type == "video":
+            frames_dir = Path(state["frames_dir"])
+            with suppress(Exception):
+                shutil.rmtree(frames_dir, ignore_errors=True)
+            for scene in scenes:
+                scene["frame_path"] = None
+
         audit = AuditFields(
             provider=provider,
             model=model,
@@ -447,6 +567,16 @@ class MediaAnalysisAgent:
         )
         profile = {
             "summary": summary,
+            "summary_status": summary_status,
+            "analysis_status": "degraded" if degraded else "completed",
+            "summary_basis": (
+                "sampled_frames"
+                if file_type == "video"
+                else ("full_image" if file_type == "image" else "media_evidence")
+            ),
+            "sampled_frames_notice": sampled_notice,
+            "media_type": file_type,
+            "vision_invoked": bool(is_visual and vision_paths),
             "scene_count": len(state.get("scenes", [])),
             "transcript_segments_count": len(state.get("transcript_segments", [])),
             "detected_elements": [a.model_dump(mode="json") for a in detected_assets],
@@ -454,6 +584,7 @@ class MediaAnalysisAgent:
         return {
             "content_profile": profile,
             "inventory": inventory.model_dump(mode="json"),
+            "scenes": scenes if file_type == "video" else state.get("scenes", []),
             "provider": provider,
             "model": model,
             "host": host,

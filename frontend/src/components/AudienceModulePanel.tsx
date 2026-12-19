@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowRight } from 'lucide-react'
 import { Link, useLocation } from 'react-router-dom'
 import {
@@ -17,12 +17,29 @@ interface AudienceModulePanelProps {
 export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePanelProps) {
   const location = useLocation()
   const focusContentId = (location.state as { focusContentId?: string } | null)?.focusContentId
+  const insightsRequestId = useRef(0)
+  const analysisRequestId = useRef(0)
   const [insights, setInsights] = useState<AudienceInsight[]>([])
+  const [insightsProjectId, setInsightsProjectId] = useState<string | null>(null)
   const [selected, setSelected] = useState<AudienceInsight | null>(null)
   const [title, setTitle] = useState('')
   const [youtubeUrl, setYoutubeUrl] = useState('')
+  const [inlineCommentsState, setInlineCommentsState] = useState({ projectId, value: '' })
+  const inlineComments = inlineCommentsState.projectId === projectId ? inlineCommentsState.value : ''
+  const setInlineComments = (value: string) => setInlineCommentsState({ projectId, value })
   const [datasetFile, setDatasetFile] = useState<File | null>(null)
-  const [loading, setLoading] = useState(false)
+  const [latestAnalysisState, setLatestAnalysisState] = useState<{
+    projectId: string
+    insight: AudienceInsight
+  } | null>(null)
+  const latestAnalysis =
+    latestAnalysisState?.projectId === projectId ? latestAnalysisState.insight : null
+  const setLatestAnalysis = (insight: AudienceInsight | null) => {
+    setLatestAnalysisState(insight ? { projectId, insight } : null)
+  }
+  const [fileLoading, setFileLoading] = useState(false)
+  const [youtubeLoading, setYoutubeLoading] = useState(false)
+  const [inlineLoading, setInlineLoading] = useState(false)
   const [insightsLoading, setInsightsLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState<string | null>(null)
@@ -30,11 +47,14 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
   const [dateFilter, setDateFilter] = useState('')
 
   const refresh = useCallback(async () => {
+    const requestId = ++insightsRequestId.current
     setInsightsLoading(true)
     setError(null)
     try {
       const list = await listAudienceInsights(projectId)
+      if (requestId !== insightsRequestId.current) return
       setInsights(list)
+      setInsightsProjectId(projectId)
       if (list.length > 0) {
         setSelected((prev) =>
           list.find((insight) => insight.content_id === focusContentId) ??
@@ -45,9 +65,11 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
         setSelected(null)
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load audience insights')
+      if (requestId === insightsRequestId.current) {
+        setError(err instanceof Error ? err.message : 'Failed to load audience insights')
+      }
     } finally {
-      setInsightsLoading(false)
+      if (requestId === insightsRequestId.current) setInsightsLoading(false)
     }
   }, [focusContentId, projectId])
 
@@ -55,12 +77,18 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
     void Promise.resolve().then(refresh)
   }, [refresh])
 
+  useEffect(() => {
+    analysisRequestId.current += 1
+  }, [projectId])
+
   async function handleFileSubmit(e: FormEvent) {
     e.preventDefault()
     if (!datasetFile) return
-    setLoading(true)
+    const requestId = ++analysisRequestId.current
+    setFileLoading(true)
     setError(null)
     setSuccess(null)
+    setLatestAnalysis(null)
     try {
       const fd = new FormData()
       fd.append('project_id', projectId)
@@ -68,25 +96,32 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
       fd.append('period', 'uploaded-batch')
       fd.append('file', datasetFile)
       const res = await analyzeAudienceFile(fd)
+      if (requestId !== analysisRequestId.current) return
+      setLatestAnalysis(res)
       setSuccess(`Analyzed ${res.dataset_size} valid comment(s) across EN/TE/HI.`)
       setTitle('')
       setDatasetFile(null)
       await refresh()
+      if (requestId !== analysisRequestId.current) return
       setSelected(res)
       onChanged?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Audience file analysis failed')
+      if (requestId === analysisRequestId.current) {
+        setError(err instanceof Error ? err.message : 'Audience file analysis failed')
+      }
     } finally {
-      setLoading(false)
+      setFileLoading(false)
     }
   }
 
   async function handleYouTubeSubmit(e: FormEvent) {
     e.preventDefault()
     if (!youtubeUrl.trim()) return
-    setLoading(true)
+    const requestId = ++analysisRequestId.current
+    setYoutubeLoading(true)
     setError(null)
     setSuccess(null)
+    setLatestAnalysis(null)
     try {
       const res = await analyzeAudienceJson({
         project_id: projectId,
@@ -94,24 +129,76 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
         source: 'youtube',
         youtube_url_or_id: youtubeUrl.trim(),
       })
-      setSuccess(`Fetched and analyzed ${res.dataset_size} YouTube comment(s).`)
+      if (requestId !== analysisRequestId.current) return
+      setLatestAnalysis(res)
+      const retrievedCount = res.retrieved_comment_count ?? res.dataset_size
+      setSuccess(
+        `Fetched ${retrievedCount} YouTube comment(s); analyzed ${res.dataset_size} valid comment(s).`,
+      )
       setYoutubeUrl('')
       await refresh()
+      if (requestId !== analysisRequestId.current) return
       setSelected(res)
       onChanged?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'YouTube import failed')
+      if (requestId === analysisRequestId.current) {
+        setError(err instanceof Error ? err.message : 'YouTube import failed')
+      }
     } finally {
-      setLoading(false)
+      setYoutubeLoading(false)
     }
   }
 
-  const visibleInsights = insights.filter((insight) => {
+  async function handleInlineSubmit(e: FormEvent) {
+    e.preventDefault()
+    const comments = inlineComments
+      .split(/\r?\n/)
+      .map((text) => text.trim())
+      .filter(Boolean)
+    if (comments.length === 0) {
+      setError('Paste at least one non-empty comment to analyze.')
+      return
+    }
+    if (comments.length > 500) {
+      setError('Submit no more than 500 comments at a time.')
+      return
+    }
+    const requestId = ++analysisRequestId.current
+    setInlineLoading(true)
+    setError(null)
+    setSuccess(null)
+    setLatestAnalysis(null)
+    try {
+      const res = await analyzeAudienceJson({
+        project_id: projectId,
+        title: title.trim() || 'Pasted YouTube comments',
+        source: 'inline',
+        comments: comments.map((text, index) => ({ id: `pasted-${index + 1}`, text })),
+      })
+      if (requestId !== analysisRequestId.current) return
+      setLatestAnalysis(res)
+      setSuccess(`Analyzed ${res.dataset_size} valid comment(s).`)
+      setInlineComments('')
+      await refresh()
+      if (requestId !== analysisRequestId.current) return
+      setSelected(res)
+      onChanged?.()
+    } catch (err) {
+      if (requestId === analysisRequestId.current) {
+        setError(err instanceof Error ? err.message : 'Comment analysis failed')
+      }
+    } finally {
+      setInlineLoading(false)
+    }
+  }
+
+  const projectInsights = insightsProjectId === projectId ? insights : []
+  const visibleInsights = projectInsights.filter((insight) => {
     const sourceMatches = !sourceFilter || insight.platform === sourceFilter || insight.source === sourceFilter
     const dateMatches = !dateFilter || insight.created_at.slice(0, 10) >= dateFilter
     return sourceMatches && dateMatches
   })
-  const sourceOptions = Array.from(new Set(insights.map((insight) => insight.platform))).sort()
+  const sourceOptions = Array.from(new Set(projectInsights.map((insight) => insight.platform))).sort()
   const selectedVisible = selected && visibleInsights.some((insight) => insight.content_id === selected.content_id)
     ? selected
     : visibleInsights[0] ?? null
@@ -119,6 +206,10 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
     counts[insight.platform] = (counts[insight.platform] ?? 0) + 1
     return counts
   }, {})
+  const latestTotal = latestAnalysis
+    ? latestAnalysis.total_comments ?? latestAnalysis.dataset_size
+    : 0
+  const currentInsightsLoading = insightsLoading || insightsProjectId !== projectId
 
   return (
     <div className="module-stack">
@@ -151,8 +242,8 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
             </label>
           </div>
           <div className="button-row">
-            <button className="primary-button" type="submit" disabled={loading}>
-              {loading ? 'Analyzing...' : 'Upload & analyze comments'}
+            <button className="primary-button" type="submit" disabled={fileLoading}>
+              {fileLoading ? 'Analyzing...' : 'Upload & analyze comments'}
             </button>
           </div>
         </form>
@@ -177,8 +268,32 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
             </label>
           </div>
           <div className="button-row">
-            <button className="secondary-button" type="submit" disabled={loading}>
-              Fetch YouTube comments
+            <button className="secondary-button" type="submit" disabled={youtubeLoading}>
+              {youtubeLoading ? 'Fetching & analyzing...' : 'Fetch YouTube comments'}
+            </button>
+          </div>
+        </form>
+
+        <form className="panel-card" onSubmit={handleInlineSubmit}>
+          <p className="eyebrow">MODULE 4 · PASTED COMMENT ANALYSIS</p>
+          <h3>Analyze YouTube comments</h3>
+          <p className="muted-copy">
+            Paste one comment per line. Empty lines are ignored; duplicate comments are handled by
+            the backend analysis pipeline.
+          </p>
+          <label className="field">
+            <span>Comments (up to 500)</span>
+            <textarea
+              rows={7}
+              maxLength={500 * 5000}
+              value={inlineComments}
+              onChange={(event) => setInlineComments(event.target.value)}
+              placeholder={'The visuals are amazing!\nI hope the next video explains the story.'}
+            />
+          </label>
+          <div className="button-row">
+            <button className="primary-button" type="submit" disabled={inlineLoading}>
+              {inlineLoading ? 'Analyzing...' : 'Analyze pasted comments'}
             </button>
           </div>
         </form>
@@ -193,6 +308,68 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
         </div>
       )}
       {success && <p className="alert-success">{success}</p>}
+
+      {latestAnalysis && (
+        <section className="panel-card" aria-label="Latest audience analysis">
+          <div className="panel-header">
+            <div>
+              <p className="eyebrow">LATEST COMMENT ANALYSIS</p>
+              <h3>{latestAnalysis.title ?? 'Audience insights'}</h3>
+            </div>
+            <span className="badge">
+              {latestAnalysis.overall_sentiment ?? 'Sentiment unavailable'}
+            </span>
+          </div>
+          <p className="muted-copy">
+            {latestAnalysis.source === 'youtube'
+              ? `${latestAnalysis.retrieved_comment_count ?? latestTotal} comments retrieved · `
+              : `${latestAnalysis.retrieved_comment_count ?? latestTotal} comments submitted · `}
+            {latestTotal} valid {latestTotal === 1 ? 'comment' : 'comments'} analyzed
+            {latestAnalysis.audit.degraded ? ' · Degraded analysis' : ''}
+          </p>
+          {latestAnalysis.summary && <p className="summary-box">{latestAnalysis.summary}</p>}
+          <div className="charts-grid">
+            {(['positive', 'negative', 'neutral'] as const).map((sentiment) => {
+              const percentage = latestAnalysis.sentiment_distribution[sentiment] ?? 0
+              const count = latestAnalysis.sentiment_counts?.[sentiment]
+              return (
+                <div className="chart-box" key={sentiment}>
+                  <h5>{sentiment[0].toUpperCase() + sentiment.slice(1)}</h5>
+                  <div className="bar-row">
+                    <span>{count ?? '—'} {count === 1 ? 'comment' : 'comments'}</span>
+                    <div className="bar-track">
+                      <div
+                        className={`bar-fill bar-${sentiment}`}
+                        style={{ width: `${Math.min(100, Math.max(0, percentage))}%` }}
+                      />
+                    </div>
+                    <strong>{percentage}%</strong>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+          <div className="charts-grid">
+            {([
+              ['Positive themes', latestAnalysis.positive_themes],
+              ['Negative themes', latestAnalysis.negative_themes],
+              ['Trending topics', latestAnalysis.trending_topics ?? latestAnalysis.topics],
+              ['Common questions', latestAnalysis.common_questions],
+              ['Audience interests', latestAnalysis.audience_interests],
+              ['Recommendations', latestAnalysis.recommendations],
+            ] as const).map(([heading, items]) => (
+              <div className="chart-box" key={heading}>
+                <h5>{heading}</h5>
+                {items?.length ? (
+                  <ul className="compact-list">
+                    {items.map((item, index) => <li key={`${heading}-${index}`}>{item}</li>)}
+                  </ul>
+                ) : <p className="muted-copy">No items returned.</p>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <div className="panel-card">
         <div className="panel-header">
@@ -216,7 +393,7 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
           </label>
         </div>
 
-        {!insightsLoading && visibleInsights.length > 0 && (
+        {!currentInsightsLoading && visibleInsights.length > 0 && (
           <>
             <div className="metric-grid audience-metrics">
               <article className="metric-card"><span className="metric-icon">+</span><p>Positive summaries</p><strong>{selectedVisible ? selectedVisible.sentiment_distribution.positive ?? 0 : 0}%</strong><small>Backend-reported distribution</small></article>
@@ -235,13 +412,13 @@ export function AudienceModulePanel({ projectId, onChanged }: AudienceModulePane
           </>
         )}
 
-        {insightsLoading ? (
+        {currentInsightsLoading ? (
           <p className="loading-state" role="status">Loading audience analyses...</p>
         ) : visibleInsights.length === 0 ? (
           <p className="empty-state">
             {error
               ? 'Audience analyses are unavailable. Retry loading before starting a new analysis.'
-              : insights.length === 0
+              : projectInsights.length === 0
                 ? 'Import a CSV/JSON file or YouTube video to view insights.'
                 : 'No datasets match the selected source or date.'}
           </p>

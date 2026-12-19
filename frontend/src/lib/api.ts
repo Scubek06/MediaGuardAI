@@ -133,9 +133,19 @@ export interface MediaAsset {
   file_size_bytes: number
   confidential: boolean
   status: string
+  summary?: string | null
+  summary_status?: 'pending' | 'completed' | 'failed' | null
+  analysis_status?: string | null
+  sampled_frames_notice?: string | null
   technical_metadata: Record<string, unknown>
   content_profile: {
     summary?: string
+    summary_basis?: string
+    summary_status?: 'pending' | 'completed' | 'failed'
+    analysis_status?: 'completed' | 'degraded'
+    sampled_frame_count?: number
+    sampled_frames_notice?: string | null
+    vision_invoked?: boolean
     scene_count?: number
     transcript_segments_count?: number
     detected_elements?: Array<{
@@ -314,7 +324,21 @@ export interface AudienceInsight {
   source: string
   period: string
   dataset_size: number
+  total_comments?: number
+  retrieved_comment_count?: number
+  overall_sentiment?: 'Positive' | 'Negative' | 'Neutral' | 'Mixed'
+  sentiment_counts?: {
+    positive: number
+    negative: number
+    neutral: number
+  }
   sentiment_distribution: Record<string, number>
+  positive_themes?: string[]
+  negative_themes?: string[]
+  trending_topics?: string[]
+  common_questions?: string[]
+  audience_interests?: string[]
+  recommendations?: string[]
   topics: string[]
   aspects: Array<{ aspect?: string; sentiment?: string; mention_count?: number }>
   trend: Array<{ date: string; positive: number; neutral: number; negative: number }>
@@ -575,7 +599,32 @@ export async function restoreStoredSession(): Promise<boolean> {
 
 function extractErrorMessage(body: unknown, fallback: string): string {
   if (typeof body !== 'object' || body === null) return fallback
-  const payload = body as { error?: { message?: unknown }; detail?: unknown }
+  const payload = body as {
+    error?: { message?: unknown; details?: unknown }
+    detail?: unknown
+  }
+  const details = payload.error?.details
+  if (Array.isArray(details)) {
+    const messages = details
+      .filter((issue): issue is { loc?: unknown; msg: string } =>
+        typeof issue === 'object' && issue !== null && 'msg' in issue &&
+        typeof issue.msg === 'string',
+      )
+      .map((issue) => {
+        const location = Array.isArray(issue.loc)
+          ? issue.loc.filter((part): part is string | number =>
+              typeof part === 'string' || typeof part === 'number',
+            )
+          : []
+        const field = location.filter((part) => part !== 'body').at(-1)
+        const label = typeof field === 'string'
+          ? field.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
+          : 'Input'
+        return `${label}: ${issue.msg}`
+      })
+      .slice(0, 3)
+    if (messages.length) return messages.join('; ')
+  }
   if (typeof payload.error?.message === 'string') return payload.error.message
   if (typeof payload.detail === 'string') return payload.detail
   return fallback

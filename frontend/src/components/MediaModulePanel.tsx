@@ -29,6 +29,34 @@ interface MediaModulePanelProps {
   onChanged?: () => void
 }
 
+interface UploadedMediaPreview {
+  projectId: string
+  assetId: string
+  filename: string
+  mimeType: string
+  url: string
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return 'Unavailable'
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  return `${value.toFixed(1)} ${units[unitIndex]}`
+}
+
+function formatDuration(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
+  const minutes = Math.floor(value / 60)
+  const seconds = Math.floor(value % 60)
+  return `${minutes}:${seconds.toString().padStart(2, '0')}`
+}
+
 export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps) {
   const location = useLocation()
   const { notify } = useNotifications()
@@ -91,6 +119,8 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   const [sourceUrl, setSourceUrl] = useState('')
   const [mediaFile, setMediaFile] = useState<File | null>(null)
   const [mediaFileInputKey, setMediaFileInputKey] = useState(0)
+  const [uploadedPreview, setUploadedPreview] = useState<UploadedMediaPreview | null>(null)
+  const previewUrlRef = useRef<string | null>(null)
 
   const [refName, setRefName] = useState('')
   const [refFile, setRefFile] = useState<File | null>(null)
@@ -136,6 +166,14 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
   useEffect(() => {
     void Promise.resolve().then(refresh)
   }, [refresh])
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(previewUrlRef.current)
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!detailAssetId) return
@@ -205,11 +243,25 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
 
   async function handleMediaUpload(e: FormEvent) {
     e.preventDefault()
-    const validationError = validateMediaSelection(mediaFile, sourceUrl)
+    const fileToUpload = mediaFile
+    const validationError = validateMediaSelection(fileToUpload, sourceUrl)
     if (validationError) {
       setMediaError(validationError)
       return
     }
+    if (previewUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(previewUrlRef.current)
+    }
+    listRequestId.current += 1
+    detailRequestId.current += 1
+    previewUrlRef.current = null
+    setUploadedPreview(null)
+    selectedAssetId.current = null
+    setSelectedAssetRecord(null)
+    setSimilarity(null)
+    setTaskStatusAssetId(null)
+    setDetailLoading(false)
+    setLoading(false)
     setOperation('media')
     setMediaError(null)
     setTaskStatus(null)
@@ -227,14 +279,54 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
       fd.append('modification_planned', String(modificationPlanned))
       fd.append('distribution_channels', platforms)
       fd.append('confidential', String(confidential))
-      fd.append('auto_process', String(Boolean(mediaFile)))
-      if (mediaFile) fd.append('file', mediaFile)
+      fd.append('auto_process', String(Boolean(fileToUpload)))
+      if (fileToUpload) fd.append('file', fileToUpload)
       if (sourceUrl.trim()) fd.append('source_url', sourceUrl.trim())
 
       const created = await uploadMedia(fd)
       const assetTitle = created.project_metadata.title ?? created.filename
-      if (mediaFile) {
-        notify(`Upload saved for "${assetTitle}". Media analysis is queued.`, 'success')
+      if (fileToUpload) {
+        const visualSummary = created.content_profile.summary ?? created.summary
+        const summaryStatus = created.content_profile.summary_status ?? created.summary_status
+        const hasPendingTask =
+          Boolean(created.task_id) &&
+          ['uploaded', 'pending', 'queued', 'processing', 'running'].includes(created.status)
+        const processingFailed =
+          created.status === 'failed' ||
+          summaryStatus === 'failed' ||
+          visualSummary?.toLowerCase().startsWith('media summary unavailable') === true ||
+          Boolean(
+            (created.file_type === 'image' || created.file_type === 'video') &&
+            !visualSummary &&
+            !hasPendingTask,
+          )
+        if (processingFailed) {
+          const message = `Upload saved for "${assetTitle}", but its media summary could not be generated.`
+          setMediaError(message)
+          notify(message, 'error')
+        } else if (visualSummary) {
+          notify(`Uploaded "${assetTitle}" and generated its media summary.`, 'success')
+        } else {
+          notify(`Upload saved for "${assetTitle}". Media analysis is queued.`, 'success')
+        }
+        if (created.file_type === 'image' || created.file_type === 'video') {
+          const previewUrl = typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(fileToUpload)
+            : null
+          if (previewUrl) {
+            if (previewUrlRef.current && typeof URL.revokeObjectURL === 'function') {
+              URL.revokeObjectURL(previewUrlRef.current)
+            }
+            previewUrlRef.current = previewUrl
+            setUploadedPreview({
+              projectId,
+              assetId: created.id,
+              filename: created.filename,
+              mimeType: created.mime_type || fileToUpload.type,
+              url: previewUrl,
+            })
+          }
+        }
       } else {
         notify(
           `URL registered for "${assetTitle}". The backend stored URL metadata only; it did not download or analyze the video.`,
@@ -335,6 +427,32 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
     inventoryProjectId === projectId && selectedAssetRecord?.project_id === projectId
       ? selectedAssetRecord
       : null
+  const selectedPreview =
+    uploadedPreview?.projectId === projectId &&
+    uploadedPreview.assetId === selectedAsset?.id
+      ? uploadedPreview
+      : null
+  const mediaDuration = selectedAsset
+    ? formatDuration(selectedAsset.technical_metadata.duration_seconds)
+    : null
+  const mediaResolution = selectedAsset?.technical_metadata.resolution
+  const mediaSummary = selectedAsset
+    ? selectedAsset.content_profile.summary ?? selectedAsset.summary
+    : null
+  const summaryStatus =
+    selectedAsset?.content_profile.summary_status ?? selectedAsset?.summary_status
+  const summaryFailed =
+    summaryStatus === 'failed' ||
+    (summaryStatus !== 'completed' && taskStatus?.status === 'failed') ||
+    mediaSummary?.toLowerCase().startsWith('media summary unavailable') === true
+  const summaryPending =
+    summaryStatus === 'pending' ||
+    (summaryStatus !== 'completed' &&
+      (['pending', 'running'].includes(taskStatus?.status ?? '') ||
+        ['uploaded', 'queued', 'processing'].includes(selectedAsset?.status ?? '')))
+  const summaryStatusLabel = summaryFailed
+    ? 'Failed'
+    : summaryStatus ?? (mediaSummary ? 'completed' : summaryPending ? 'pending' : 'unavailable')
   const currentInventoryError =
     inventoryErrorProjectId === projectId ? inventoryError : null
   const inventoryLoading = loading || (inventoryProjectId !== projectId && !currentInventoryError)
@@ -630,9 +748,74 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                     download or analyze the video, so media processing is unavailable for this entry.
                   </p>
                 )}
-                {selectedAsset.content_profile?.summary && (
-                  <p className="summary-box">{selectedAsset.content_profile.summary}</p>
+                {selectedPreview && selectedAsset.file_type === 'image' && (
+                  <div className="media-preview">
+                    <p className="muted-copy">{selectedPreview.filename}</p>
+                    <img
+                      src={selectedPreview.url}
+                      alt={`Preview of ${selectedPreview.filename}`}
+                      style={{ maxWidth: '100%', maxHeight: 420, objectFit: 'contain' }}
+                    />
+                  </div>
                 )}
+                {selectedPreview && selectedAsset.file_type === 'video' && (
+                  <div className="media-preview">
+                    <p className="muted-copy">{selectedPreview.filename}</p>
+                    <video
+                      controls
+                      preload="metadata"
+                      src={selectedPreview.url}
+                      aria-label={`Preview of ${selectedPreview.filename}`}
+                      style={{ maxWidth: '100%', maxHeight: 420 }}
+                    />
+                  </div>
+                )}
+                {selectedAsset.file_path && (
+                  <div className="kv-grid">
+                    <div><span>Uploaded file</span><strong>{selectedAsset.filename}</strong></div>
+                    <div><span>File type</span><strong>{selectedAsset.mime_type || selectedAsset.file_type}</strong></div>
+                    <div><span>File size</span><strong>{formatFileSize(selectedAsset.file_size_bytes)}</strong></div>
+                    {selectedAsset.file_type === 'video' && mediaDuration && (
+                      <div><span>Duration</span><strong>{mediaDuration}</strong></div>
+                    )}
+                    {typeof mediaResolution === 'string' && (
+                      <div><span>Resolution</span><strong>{mediaResolution}</strong></div>
+                    )}
+                  </div>
+                )}
+                {['image', 'video'].includes(selectedAsset.file_type) && (
+                  <p className="muted-copy">
+                    Visual summary status: <strong>{summaryStatusLabel}</strong>
+                  </p>
+                )}
+                {mediaSummary && !summaryFailed && (
+                  <div className="summary-box">
+                    <h5>AI media summary</h5>
+                    <p>{mediaSummary}</p>
+                    {selectedAsset.content_profile.summary_basis === 'sampled_frames' && (
+                      <p className="muted-copy">
+                        {selectedAsset.content_profile.sampled_frames_notice ??
+                          selectedAsset.sampled_frames_notice ??
+                          `Video summary based on ${selectedAsset.content_profile.sampled_frame_count ?? 'representative'} sampled frame(s); the full video was not analyzed.`}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {['image', 'video'].includes(selectedAsset.file_type) &&
+                  (!mediaSummary || summaryFailed) && (
+                    <p
+                      className={
+                        summaryFailed ? 'alert-error' : 'muted-copy'
+                      }
+                      role={summaryFailed ? 'alert' : 'status'}
+                    >
+                      {summaryFailed
+                        ? 'Visual summary could not be generated. Check vision-provider configuration and retry processing.'
+                        : summaryPending
+                          ? 'Visual summary is being processed.'
+                          : 'No visual summary is available for this asset.'}
+                    </p>
+                  )}
                 {selectedAsset.audit?.provider && (
                   <p className="muted-copy">
                     Provider: <strong>{selectedAsset.audit.provider}</strong>
@@ -677,7 +860,12 @@ export function MediaModulePanel({ projectId, onChanged }: MediaModulePanelProps
                     <h5>Technical Metadata</h5>
                     <div className="kv-grid">
                       {Object.entries(selectedAsset.technical_metadata ?? {})
-                        .filter(([, value]) => value !== null && value !== undefined && value !== '')
+                        .filter(([key, value]) =>
+                          !['duration_seconds', 'resolution'].includes(key) &&
+                          value !== null &&
+                          value !== undefined &&
+                          value !== '',
+                        )
                         .map(([key, value]) => (
                           <div key={key}>
                             <span>{key.replaceAll('_', ' ')}</span>

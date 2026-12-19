@@ -10,9 +10,9 @@ from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # Project root resolution:
-# - Default: C:\MediaGuard_AI_Backend (where this code lives)
-# - Override: Set MEDIAIGUARD_PROJECT_ROOT env var to C:\MediaGuard_AI for main-repo .env
-_PROJECT_ROOT_DEFAULT = Path(__file__).resolve().parents[2]  # C:\MediaGuard_AI_Backend
+# - Default: repository root (the parent of backend/)
+# - Override: Set MEDIAIGUARD_PROJECT_ROOT when deploying from a different layout.
+_PROJECT_ROOT_DEFAULT = Path(__file__).resolve().parents[3]
 
 _project_root_override = os.environ.get("MEDIAGUARD_PROJECT_ROOT")
 if _project_root_override:

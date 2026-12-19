@@ -131,13 +131,23 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_request_validation_error(
         _request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        logger.warning("Request validation error: %s", exc.errors())
+        errors = exc.errors()
+        logger.warning(
+            "Request validation error: %s",
+            [{"loc": error.get("loc"), "msg": error.get("msg")} for error in errors],
+        )
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=_error_payload(
                 error_code="REQUEST_VALIDATION_ERROR",
                 message="Request payload or parameters failed validation.",
-                details=exc.errors(),
+                details=[
+                    {
+                        "loc": [str(part) for part in error.get("loc", ())],
+                        "msg": str(error.get("msg", "Invalid value.")),
+                    }
+                    for error in errors
+                ],
             ),
         )
 

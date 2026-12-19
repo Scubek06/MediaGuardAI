@@ -62,6 +62,40 @@ _YOUTUBE_ID_RE = re.compile(
 )
 
 
+def _validate_saved_visual_upload(file_path: Path, file_type: str) -> None:
+    """Verify that a saved image/video is actually decodable, not merely signature-valid."""
+    if file_type == "image":
+        try:
+            from PIL import Image
+
+            with Image.open(file_path) as img:
+                img.verify()
+        except Exception as exc:
+            raise ValidationAppError(
+                "Uploaded image is corrupted or unsupported.",
+                details={"filename": file_path.name},
+            ) from exc
+        return
+
+    if file_type == "video":
+        try:
+            import cv2
+
+            cap = cv2.VideoCapture(str(file_path))
+            ok = cap.isOpened()
+            readable = False
+            if ok:
+                readable, _ = cap.read()
+            cap.release()
+            if not ok or not readable:
+                raise ValueError("video could not be opened")
+        except Exception as exc:
+            raise ValidationAppError(
+                "Uploaded video is corrupted or unsupported.",
+                details={"filename": file_path.name},
+            ) from exc
+
+
 def _parse_csv_list(raw: str | None) -> list[str]:
     if not raw:
         return []
@@ -125,6 +159,12 @@ async def _serialize_media_asset(
             "intended_use": meta.intended_use,
         }
 
+    content_profile = asset.content_profile or {}
+    summary = content_profile.get("summary")
+    summary_status = content_profile.get("summary_status")
+    analysis_status = content_profile.get("analysis_status")
+    sampled_frames_notice = content_profile.get("sampled_frames_notice")
+
     return MediaAssetResponse(
         id=asset.id,
         project_id=asset.project_id,
@@ -185,6 +225,10 @@ async def _serialize_media_asset(
             "confidence_note": asset.confidence_note,
             "fallback_events": asset.fallback_events,
         },
+        summary=summary,
+        summary_status=summary_status,
+        analysis_status=analysis_status,
+        sampled_frames_notice=sampled_frames_notice,
         task_id=task_id,
         created_at=asset.created_at,
     )
@@ -321,7 +365,15 @@ async def _run_media_pipeline(
     task.progress = 100
     task.status_message = "Media processing completed"
     task.completed_at = datetime.now(UTC)
-    task.result_payload = {"asset_id": asset.id, "degraded": asset.degraded}
+    task.result_payload = {
+        "asset_id": asset.id,
+        "degraded": asset.degraded,
+        "analysis_status": asset.content_profile.get("analysis_status"),
+        "summary": asset.content_profile.get("summary"),
+        "summary_status": asset.content_profile.get("summary_status"),
+        "summary_basis": asset.content_profile.get("summary_basis"),
+        "sampled_frames_notice": asset.content_profile.get("sampled_frames_notice"),
+    }
 
     session.add(
         AIAgentLog(
@@ -551,6 +603,14 @@ async def upload_media(
             allowed=MEDIA_EXTENSIONS,
             max_size_bytes=settings.max_upload_size_bytes,
         )
+        try:
+            _validate_saved_visual_upload(saved.file_path, saved.category)
+        except Exception:
+            try:
+                saved.file_path.unlink(missing_ok=True)
+            except Exception:
+                logger.exception("Failed to clean invalid media upload %s", saved.file_path)
+            raise
         tech_meta = tech_extractor.extract(saved.file_path, saved.category).model_dump(mode="json")
         filename = saved.original_filename
         file_type = saved.category

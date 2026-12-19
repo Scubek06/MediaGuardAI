@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import asyncio
 from collections import Counter, defaultdict
 from typing import Any, TypedDict
 
@@ -18,14 +18,26 @@ from app.agents.checkpointer import get_graph_checkpointer
 from app.core.config import Settings
 from app.core.gateway.router import LLMGateway
 
+_AUDIENCE_NARRATIVE_TIMEOUT_SECONDS = 45.0
+
 
 class _AudienceSummaryLLM(BaseModel):
-    topics: list[str] = Field(default_factory=list)
-    aspects: list[dict[str, Any]] = Field(default_factory=list)
-    complaints: list[str] = Field(default_factory=list)
-    suggestions: list[str] = Field(default_factory=list)
-    summary: str = ""
-    sample_comment_ids: list[str] = Field(default_factory=list)
+    topics: list[str]
+    aspects: list[dict[str, Any]]
+    complaints: list[str]
+    suggestions: list[str]
+    summary: str = Field(min_length=1)
+    sample_comment_ids: list[str]
+    positive_themes: list[str]
+    negative_themes: list[str]
+    trending_topics: list[str]
+    common_questions: list[str]
+    audience_interests: list[str]
+    recommendations: list[str]
+
+
+class AudienceSummaryGenerationError(RuntimeError):
+    """Raised when a provider cannot return a valid audience report."""
 
 
 class AudienceWorkflowState(TypedDict, total=False):
@@ -43,6 +55,12 @@ class AudienceWorkflowState(TypedDict, total=False):
     complaints: list[str]
     suggestions: list[str]
     sample_comment_ids: list[str]
+    positive_themes: list[str]
+    negative_themes: list[str]
+    trending_topics: list[str]
+    common_questions: list[str]
+    audience_interests: list[str]
+    recommendations: list[str]
     summary: str
     limitations: str
     provider: str
@@ -50,33 +68,6 @@ class AudienceWorkflowState(TypedDict, total=False):
     host: str
     degraded: bool
     fallback_events: list[dict[str, Any]]
-
-
-_STOPWORDS = {
-    "the",
-    "and",
-    "is",
-    "this",
-    "that",
-    "for",
-    "with",
-    "was",
-    "are",
-    "very",
-    "have",
-    "from",
-    "but",
-    "not",
-    "you",
-    "your",
-    "it",
-    "in",
-    "on",
-    "to",
-    "of",
-    "a",
-    "an",
-}
 
 
 class AudienceIntelligenceAgent:
@@ -120,7 +111,8 @@ class AudienceIntelligenceAgent:
             return dict(raw_result)  # type: ignore[return-value]
 
     async def _node_preprocess_and_score(self, state: AudienceWorkflowState) -> dict[str, Any]:
-        normalized: list[NormalizedComment] = normalize_and_preprocess_comments(
+        normalized: list[NormalizedComment] = await asyncio.to_thread(
+            normalize_and_preprocess_comments,
             state.get("raw_comments", []),
             content_id=state["content_id"],
             source=state["source"],
@@ -196,6 +188,12 @@ class AudienceIntelligenceAgent:
                 "complaints": [],
                 "suggestions": [],
                 "sample_comment_ids": [],
+                "positive_themes": [],
+                "negative_themes": [],
+                "trending_topics": [],
+                "common_questions": [],
+                "audience_interests": [],
+                "recommendations": [],
                 "summary": "No non-spam comments were available for analysis.",
                 "limitations": "Empty dataset after spam and duplicate filtering.",
                 "provider": "local",
@@ -222,18 +220,26 @@ class AudienceIntelligenceAgent:
             "Return JSON with keys: 'topics' (list[str]), "
             "'aspects' (list[{aspect, sentiment, mention_count}]), "
             "'complaints' (list[str]), 'suggestions' (list[str]), 'summary' (str), "
-            "'sample_comment_ids' (list[str] chosen strictly from the provided IDs).\n\n"
+            "'sample_comment_ids' (list[str] chosen strictly from the provided IDs), "
+            "'positive_themes', 'negative_themes', 'trending_topics', 'common_questions', "
+            "'audience_interests', and 'recommendations' (each list[str]). "
+            "Return every key, using an empty list when there is no evidence for a category. "
+            "Do not invent comment counts or percentages; sentiment metrics are computed "
+            "separately from classified comments.\n\n"
             f"{wrapped}"
         )
 
         try:
-            res = await self.gateway.generate_json(
-                system_prompt=AUDIENCE_SUMMARY_SYSTEM_PROMPT,
-                user_prompt=prompt,
-                schema_model=_AudienceSummaryLLM,
-                confidential=False,
+            res = await asyncio.wait_for(
+                self.gateway.generate_json(
+                    system_prompt=AUDIENCE_SUMMARY_SYSTEM_PROMPT,
+                    user_prompt=prompt,
+                    schema_model=_AudienceSummaryLLM,
+                    confidential=False,
+                ),
+                timeout=_AUDIENCE_NARRATIVE_TIMEOUT_SECONDS,
             )
-            parsed: _AudienceSummaryLLM = res.data
+            parsed = _AudienceSummaryLLM.model_validate(res.data)
             valid_id_set = {str(c["external_comment_id"]) for c in valid_comments}
             grounded_ids = [cid for cid in parsed.sample_comment_ids if cid in valid_id_set]
             return {
@@ -241,6 +247,12 @@ class AudienceIntelligenceAgent:
                 "aspects": parsed.aspects,
                 "complaints": parsed.complaints,
                 "suggestions": parsed.suggestions,
+                "positive_themes": parsed.positive_themes,
+                "negative_themes": parsed.negative_themes,
+                "trending_topics": parsed.trending_topics,
+                "common_questions": parsed.common_questions,
+                "audience_interests": parsed.audience_interests,
+                "recommendations": parsed.recommendations,
                 "sample_comment_ids": grounded_ids or sample_ids,
                 "summary": parsed.summary,
                 "limitations": (
@@ -253,48 +265,7 @@ class AudienceIntelligenceAgent:
                 "degraded": res.degraded,
                 "fallback_events": [f.model_dump(mode="json") for f in res.fallback_events],
             }
-        except Exception:
-            # FR-M4-07: If LLMs fail, compute sentiment locally & label degraded
-            words: Counter[str] = Counter()
-            complaints: list[str] = []
-            suggestions: list[str] = []
-            for c in valid_comments:
-                txt = str(c["text"])
-                for tok in re.findall(r"[A-Za-z]{4,}", txt.lower()):
-                    if tok not in _STOPWORDS:
-                        words[tok] += 1
-                if c["sentiment"] == "negative" and len(complaints) < 5:
-                    complaints.append(txt[:140])
-                if (
-                    any(k in txt.lower() for k in ("please", "should", "add", "need", "suggest"))
-                    and len(suggestions) < 5
-                ):
-                    suggestions.append(txt[:140])
-
-            topics = [w for w, _ in words.most_common(6)]
-            dist = state.get("sentiment_distribution", {})
-            return {
-                "topics": topics,
-                "aspects": [
-                    {"aspect": t, "sentiment": "mixed", "mention_count": cnt}
-                    for t, cnt in words.most_common(4)
-                ],
-                "complaints": complaints,
-                "suggestions": suggestions,
-                "sample_comment_ids": sample_ids,
-                "summary": (
-                    f"Local degraded analysis of {len(valid_comments)} comments: "
-                    f"{dist.get('positive', 0)}% positive, {dist.get('neutral', 0)}% neutral, "
-                    f"{dist.get('negative', 0)}% negative. "
-                    "LLM narrative summary deferred until provider recovery."
-                ),
-                "limitations": (
-                    "Degraded mode: comment-level sentiment computed locally; "
-                    "LLM summarization deferred. "
-                    "Sentiment models may misread sarcasm or regional idioms."
-                ),
-                "provider": "local",
-                "model": "xlm-r-lexicon-local",
-                "host": "localhost",
-                "degraded": True,
-            }
+        except Exception as exc:
+            raise AudienceSummaryGenerationError(
+                "Audience narrative generation failed validation or provider execution."
+            ) from exc

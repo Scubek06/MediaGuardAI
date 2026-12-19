@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { analyzeAudienceFile, analyzeAudienceJson, listAudienceInsights, type AudienceInsight } from '../lib/api'
@@ -21,7 +21,16 @@ const insight: AudienceInsight = {
   source: 'csv',
   period: 'uploaded-batch',
   dataset_size: 12,
+  total_comments: 12,
+  overall_sentiment: 'Positive',
+  sentiment_counts: { positive: 6, negative: 3, neutral: 3 },
   sentiment_distribution: { positive: 50, neutral: 25, negative: 25 },
+  positive_themes: ['music'],
+  negative_themes: ['pacing'],
+  trending_topics: ['music', 'trailer'],
+  common_questions: ['When is the release?'],
+  audience_interests: ['behind-the-scenes features'],
+  recommendations: ['Publish a follow-up featurette'],
   topics: ['music', 'trailer'],
   aspects: [{ aspect: 'music', sentiment: 'positive', mention_count: 5 }],
   trend: [{ date: '2026-01-01', positive: 6, neutral: 3, negative: 3 }],
@@ -73,6 +82,84 @@ describe('AudienceModulePanel', () => {
     expect(screen.getByText('Audience Suggestions')).toBeInTheDocument()
     expect(screen.getByText('Add subtitles')).toBeInTheDocument()
     expect(screen.getByText(/Engagement totals are not provided/)).toBeInTheDocument()
+  })
+
+  it('submits pasted comments and displays structured AI results in the page', async () => {
+    const firstResult: AudienceInsight = {
+      ...insight,
+      title: 'Pasted audience feedback',
+      dataset_size: 2,
+      total_comments: 2,
+      overall_sentiment: 'Mixed',
+      sentiment_counts: { positive: 1, negative: 1, neutral: 0 },
+      sentiment_distribution: { positive: 50, negative: 50, neutral: 0 },
+      positive_themes: ['visual effects'],
+      negative_themes: ['audio mix'],
+      trending_topics: ['launch trailer'],
+      common_questions: ['When will it release?'],
+      audience_interests: ['more character stories'],
+      recommendations: ['Improve dialogue clarity'],
+      summary: 'Viewers liked the visual effects but criticized the audio mix.',
+    }
+    const secondResult: AudienceInsight = {
+      ...firstResult,
+      title: 'Updated audience feedback',
+      summary: 'The latest batch is mostly positive.',
+      overall_sentiment: 'Positive',
+    }
+    vi.mocked(listAudienceInsights).mockResolvedValue([])
+    vi.mocked(analyzeAudienceJson)
+      .mockResolvedValueOnce(firstResult)
+      .mockResolvedValueOnce(secondResult)
+    render(<MemoryRouter><AudienceModulePanel projectId="project-1" /></MemoryRouter>)
+
+    const commentsInput = screen.getByLabelText('Comments (up to 500)')
+    fireEvent.change(commentsInput, {
+      target: { value: 'The effects look amazing!\nThe dialogue is hard to hear.' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze pasted comments' }))
+
+    const firstCard = await screen.findByRole('region', { name: 'Latest audience analysis' })
+    expect(firstCard).toHaveTextContent('2 comments analyzed')
+    expect(firstCard).toHaveTextContent('Mixed')
+    expect(firstCard).toHaveTextContent('1 comment')
+    expect(firstCard).toHaveTextContent('50%')
+    expect(firstCard).toHaveTextContent('visual effects')
+    expect(firstCard).toHaveTextContent('audio mix')
+    expect(firstCard).toHaveTextContent('When will it release?')
+    expect(firstCard).toHaveTextContent('Improve dialogue clarity')
+    expect(analyzeAudienceJson).toHaveBeenNthCalledWith(1, {
+      project_id: 'project-1',
+      title: 'Pasted YouTube comments',
+      source: 'inline',
+      comments: [
+        { id: 'pasted-1', text: 'The effects look amazing!' },
+        { id: 'pasted-2', text: 'The dialogue is hard to hear.' },
+      ],
+    })
+
+    fireEvent.change(commentsInput, { target: { value: 'The new episode was excellent.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze pasted comments' }))
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: 'Latest audience analysis' })).toHaveTextContent(
+        'Updated audience feedback',
+      )
+    })
+    expect(screen.getByRole('region', { name: 'Latest audience analysis' })).toHaveTextContent(
+      'The latest batch is mostly positive.',
+    )
+  })
+
+  it('rejects empty pasted comments without calling the analysis API', async () => {
+    vi.mocked(listAudienceInsights).mockResolvedValue([])
+    render(<MemoryRouter><AudienceModulePanel projectId="project-1" /></MemoryRouter>)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze pasted comments' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Paste at least one non-empty comment to analyze.',
+    )
+    expect(analyzeAudienceJson).not.toHaveBeenCalled()
   })
 
   it('offers retry after an audience history load failure', async () => {

@@ -2,26 +2,48 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy import exists, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.insight_rag import InsightRecommendationAgent
+from app.agents.insight_rag import InsightRecommendationAgent, RAGAnswerGenerationError
 from app.api.dependencies import get_app_settings, get_llm_gateway
 from app.core.config import Settings
 from app.core.exceptions import ServiceUnavailableAppError, ValidationAppError
+from app.core.gateway.models import AllProvidersExhaustedError
 from app.core.gateway.router import LLMGateway
+from app.core.logging import request_id_ctx_var
 from app.core.security import get_current_user, record_audit_log, verify_project_access
 from app.db.session import get_db_session
-from app.models.entities import AIAgentLog, AITask, Contract, KBChunk, Recommendation, User
+from app.models.entities import AIAgentLog, AITask, Contract, KBChunk, Project, Recommendation, User
 from app.rag.indexer import KBIndexingError, KnowledgeBaseIndexer
 from app.rag.retriever import HybridRetriever
 from app.schemas.audience_rag_reports import KBIndexRequest, RagChatRequest, RagChatResponse
 
 router = APIRouter(tags=["Module 5: Knowledge Base & RAG"])
+logger = logging.getLogger(__name__)
+_RAG_RETRIEVAL_TIMEOUT_SECONDS = 30.0
+_RAG_GENERATION_TIMEOUT_SECONDS = 45.0
+
+
+def _is_projects_listing_query(query: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9\s]+", " ", query.casefold())
+    normalized = " ".join(normalized.split())
+    patterns = (
+        r"\bwhat projects (?:exist|are there|are available|do (?:i|we) have)\b",
+        r"\bwhat (?:are|is) (?:my|our) projects\b",
+        r"\blist (?:my |our |all |accessible )?projects\b",
+        r"\bshow (?:me )?(?:my |our |all |accessible )?projects\b",
+        r"\bwhich projects (?:exist|are available|do (?:i|we) have)\b",
+    )
+    return any(re.search(pattern, normalized) for pattern in patterns)
 
 
 def _serialize_cited_source(project_id: str, source: dict[str, Any]) -> dict[str, Any]:
@@ -201,29 +223,178 @@ async def ai_rag_chat(
     session.add(task)
     await session.flush()
 
+    if _is_projects_listing_query(payload.query):
+        project_stmt = select(Project)
+        count_stmt = select(Project.id)
+        if current_user.role != "admin":
+            project_stmt = project_stmt.where(Project.owner_id == current_user.id)
+            count_stmt = count_stmt.where(Project.owner_id == current_user.id)
+        total = len((await session.execute(count_stmt)).scalars().all())
+        accessible_projects = (
+            (
+                await session.execute(
+                    project_stmt.order_by(Project.created_at.desc()).limit(100)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not accessible_projects:
+            answer = "No projects are currently available to this account."
+        else:
+            project_lines = [f"- {row.name}" for row in accessible_projects]
+            prefix = (
+                f"Showing the first {len(accessible_projects)} of {total} accessible projects:\n"
+                if total > len(accessible_projects)
+                else f"Accessible projects ({total}):\n"
+            )
+            answer = prefix + "\n".join(project_lines)
+
+        task.status = "completed"
+        task.progress = 100
+        task.status_message = "Authorized project list returned"
+        task.completed_at = datetime.now(UTC)
+        task.result_payload = {"answer_source": "authorized_project_list"}
+        session.add(
+            AIAgentLog(
+                task_id=task.id,
+                agent_name="InsightRecommendationAgent",
+                action="ai_chat",
+                status="completed",
+                provider="local",
+                model="authorized-project-list",
+                host="database",
+                degraded=False,
+                input_ref=payload.project_id,
+                output_ref=task.id,
+            )
+        )
+        await record_audit_log(
+            session,
+            action="ai.chat",
+            resource_type="project",
+            resource_id=payload.project_id,
+            user_id=current_user.id,
+            project_id=payload.project_id,
+            details={
+                "answer_source": "authorized_project_list",
+                "accessible_project_count": total,
+            },
+            request=request,
+        )
+        await session.commit()
+        return RagChatResponse(
+            project_id=payload.project_id,
+            query=payload.query,
+            answer=answer,
+            insufficient_evidence=False,
+            answer_source="authorized_project_list",
+            cited_sources=[],
+            recommendations=[],
+            retrieval_audit={"source": "authorized_project_data", "project_count": total},
+            generation_audit={
+                "provider": "local",
+                "model": "authorized-project-list",
+                "host": "database",
+                "degraded": False,
+                "confidential_evidence_used": False,
+            },
+        )
+
     retriever = HybridRetriever(gateway)
-    chunks, retrieval_audit = await retriever.retrieve(
-        session,
-        project_id=payload.project_id,
-        query=payload.query,
-        top_k=payload.top_k,
-        source_type=payload.source_type,
-        content_id=payload.content_id,
-        document_type=payload.document_type,
-        confidential=payload.confidential,
-        allow_confidential=allow_confidential,
-    )
+    try:
+        chunks, retrieval_audit = await asyncio.wait_for(
+            retriever.retrieve(
+                session,
+                project_id=payload.project_id,
+                query=payload.query,
+                top_k=payload.top_k,
+                source_type=payload.source_type,
+                content_id=payload.content_id,
+                document_type=payload.document_type,
+                confidential=payload.confidential,
+                allow_confidential=allow_confidential,
+            ),
+            timeout=_RAG_RETRIEVAL_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        logger.warning(
+            "RAG retrieval timed out request_id=%s project_id=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+        )
+        raise ServiceUnavailableAppError(
+            "Knowledge Base retrieval timed out. Check the embedding provider and retry.",
+            details={"stage": "retrieval", "reason": "timeout", "retryable": True},
+        ) from exc
+    except AllProvidersExhaustedError as exc:
+        logger.warning(
+            "RAG embedding provider unavailable request_id=%s project_id=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+        )
+        raise ServiceUnavailableAppError(
+            "No configured embedding provider is available for indexed evidence.",
+            details={"stage": "retrieval", "reason": "provider_unavailable"},
+        ) from exc
+    except SQLAlchemyError as exc:
+        logger.exception(
+            "RAG vector retrieval database failure request_id=%s project_id=%s exception_type=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+            type(exc).__name__,
+        )
+        raise ServiceUnavailableAppError(
+            "Knowledge Base storage is temporarily unavailable.",
+            details={"stage": "retrieval", "reason": "database_unavailable"},
+        ) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.exception(
+            "RAG retrieval returned invalid data request_id=%s project_id=%s exception_type=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+            type(exc).__name__,
+        )
+        raise ServiceUnavailableAppError(
+            "The embedding provider returned invalid retrieval data.",
+            details={"stage": "retrieval", "reason": "invalid_provider_response"},
+        ) from exc
 
     contains_confidential_evidence = any(chunk.confidential for chunk in chunks)
     generation_confidential = payload.confidential or contains_confidential_evidence
     agent = InsightRecommendationAgent(gateway=gateway, settings=settings)
-    state = await agent.run(
-        task_id=task.id,
-        project_id=payload.project_id,
-        query=payload.query,
-        chunks=chunks,
-        confidential=generation_confidential,
-    )
+    try:
+        state = await asyncio.wait_for(
+            agent.run(
+                task_id=task.id,
+                project_id=payload.project_id,
+                query=payload.query,
+                chunks=chunks,
+                confidential=generation_confidential,
+            ),
+            timeout=_RAG_GENERATION_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        logger.warning(
+            "RAG answer generation timed out request_id=%s project_id=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+        )
+        raise ServiceUnavailableAppError(
+            "The configured language model did not respond in time. Retry or select a local provider.",
+            details={"stage": "generation", "reason": "timeout", "retryable": True},
+        ) from exc
+    except RAGAnswerGenerationError as exc:
+        logger.warning(
+            "RAG answer generation failed request_id=%s project_id=%s exception_type=%s",
+            request_id_ctx_var.get("-"),
+            payload.project_id,
+            type(exc.__cause__).__name__ if exc.__cause__ else type(exc).__name__,
+        )
+        raise ServiceUnavailableAppError(
+            "A valid grounded answer could not be generated. Check provider configuration and retry.",
+            details={"stage": "generation", "reason": "provider_or_response_failure"},
+        ) from exc
 
     recs = list(state.get("recommendations", []))
     for r in recs:

@@ -48,6 +48,10 @@ class MediaAssetResponse(BaseModel):
     scenes: list[dict[str, Any]] = Field(default_factory=list)
     similarity_matches: list[dict[str, Any]] = Field(default_factory=list)
     audit: dict[str, Any] = Field(default_factory=dict)
+    summary: str | None = None
+    summary_status: str | None = None
+    analysis_status: str | None = None
+    sampled_frames_notice: str | None = None
     task_id: str | None = None
     created_at: datetime
 

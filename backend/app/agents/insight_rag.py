@@ -7,17 +7,18 @@ from typing import Any, TypedDict
 
 from ai_engine.prompts.templates import RAG_QA_SYSTEM_PROMPT, wrap_untrusted_content
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.agents.checkpointer import get_graph_checkpointer
 from app.core.config import Settings
+from app.core.gateway.models import AllProvidersExhaustedError, ConfidentialRoutingError
 from app.core.gateway.router import LLMGateway
 from app.rag.retriever import RetrievedChunk
 from app.schemas.contracts import AuditFields, RecommendationRecord
 
 
 class _RAGAnswerLLM(BaseModel):
-    answer: str
+    answer: str = Field(min_length=1)
     cited_evidence_ids: list[str] = Field(default_factory=list)
     recommendations: list[str] = Field(default_factory=list)
 
@@ -36,6 +37,10 @@ class RAGWorkflowState(TypedDict, total=False):
     host: str
     degraded: bool
     fallback_events: list[dict[str, Any]]
+
+
+class RAGAnswerGenerationError(RuntimeError):
+    """Raised when a grounded response cannot be generated or validated."""
 
 
 class InsightRecommendationAgent:
@@ -174,32 +179,56 @@ class InsightRecommendationAgent:
                 confidential=state.get("confidential", False),
             )
             parsed: _RAGAnswerLLM = res.data
+            answer = parsed.answer.strip()
+            if not answer:
+                raise ValueError("The provider returned an empty answer.")
             provider = res.provider
             model = res.model
             host = res.host
             degraded = res.degraded
             fallbacks = [f.model_dump(mode="json") for f in res.fallback_events]
-            # Validate every cited evidence ID exists in retrieved chunks (IT-17, FR-M6-09)
             cited_ids = [cid for cid in parsed.cited_evidence_ids if cid in by_chunk_id]
-            answer = parsed.answer
             rec_texts = parsed.recommendations
-        except Exception:
-            degraded = True
-            cited_ids = [str(c["chunk_id"]) for c in chunks[:3]]
-            snippets = "; ".join(
-                f"[{c['source_type']}:{c['source_id']}] {str(c['text'])[:180]}" for c in chunks[:3]
-            )
-            answer = (
-                f"Based on {len(chunks)} retrieved knowledge base record(s) (degraded local mode): "
-                f"{snippets}"
-            )
-            rec_texts = [
-                "Review the cited contract clauses, media indicators, and audience signals "
-                "with your project team before publication."
-            ]
+        except (
+            AllProvidersExhaustedError,
+            ConfidentialRoutingError,
+            ValidationError,
+            ValueError,
+        ) as exc:
+            raise RAGAnswerGenerationError(
+                "The configured providers could not generate a valid grounded answer."
+            ) from exc
 
         if not cited_ids:
-            cited_ids = [str(c["chunk_id"]) for c in chunks[:2]]
+            answer = (
+                "The retrieved records did not include valid supporting citations, so I cannot "
+                "provide a grounded answer. Re-index relevant project evidence and try again."
+            )
+            rec = RecommendationRecord(
+                recommendation_id=f"rec-{uuid.uuid4().hex[:8]}",
+                text=answer,
+                supporting_evidence_ids=[],
+                retrieval_scores=[],
+                insufficient_evidence=True,
+                audit=AuditFields(
+                    provider="local",
+                    model="rag-grounding-guard",
+                    host="localhost",
+                    degraded=False,
+                    confidence_note="The model did not cite any retrieved evidence.",
+                ),
+            )
+            return {
+                "answer": answer,
+                "cited_sources": [],
+                "recommendations": [rec.model_dump(mode="json")],
+                "insufficient_evidence": True,
+                "provider": "local",
+                "model": "rag-grounding-guard",
+                "host": "localhost",
+                "degraded": False,
+                "fallback_events": [],
+            }
 
         cited_sources = [by_chunk_id[cid] for cid in cited_ids if cid in by_chunk_id]
         scores = [float(by_chunk_id[cid]["score"]) for cid in cited_ids if cid in by_chunk_id]
@@ -209,9 +238,7 @@ class InsightRecommendationAgent:
             host=host,
             degraded=degraded,
             confidence_note=(
-                "Extractive degraded RAG summary without hosted LLM."
-                if degraded
-                else "Grounded against validated KB chunks."
+                "Grounded against validated KB chunks using the configured provider."
             ),
         )
         recs = [

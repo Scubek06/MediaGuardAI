@@ -8,6 +8,7 @@ from typing import cast
 
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies import get_app_settings
@@ -21,26 +22,28 @@ from app.core.security import (
     verify_password,
 )
 from app.db.session import get_db_session
-from app.models.entities import User
-from app.models.entities import RefreshSession
-from app.services.auth_tokens import (
-    generate_otp, issue_refresh_session, otp_digest, revoke_refresh_session,
-    rotate_refresh_session,
-)
-from app.services.brevo_email import send_verification_otp
+from app.models.entities import RefreshSession, User
 from app.schemas.auth import (
     EmailVerificationResponse,
     LoginRequest,
+    LogoutResponse,
     RefreshRequest,
+    RegisterRequest,
     RegistrationResponse,
     ResendOtpRequest,
-    RegisterRequest,
     TokenResponse,
     UserResponse,
     VerifyEmailRequest,
-    LogoutResponse,
 )
 from app.schemas.contracts import UserRole
+from app.services.auth_tokens import (
+    generate_otp,
+    issue_refresh_session,
+    otp_digest,
+    revoke_refresh_session,
+    rotate_refresh_session,
+)
+from app.services.brevo_email import send_verification_otp
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -106,7 +109,11 @@ async def register_user(
         otp_attempts=0,
     )
     session.add(user)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise ValidationAppError("An account with this email already exists.") from exc
     await record_audit_log(
         session,
         action="user.registered",

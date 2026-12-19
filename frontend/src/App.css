@@ -9,6 +9,8 @@
 .audience-metrics { margin: 12px 0; }
 .audience-metrics .metric-icon { font-size: 1.1rem; }
 .source-breakdown { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 14px; }
+.media-preview { display: grid; gap: 8px; overflow: hidden; }
+.media-preview img, .media-preview video { display: block; border-radius: 8px; }
 .workflow-progress { display: grid; gap: 12px; }
 .workflow-stage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
 .workflow-stage { display: grid; gap: 5px; border: 1px solid var(--border); border-radius: 9px; background: #fff; padding: 12px; color: var(--text); }

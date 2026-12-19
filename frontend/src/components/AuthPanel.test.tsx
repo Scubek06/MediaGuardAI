@@ -37,6 +37,41 @@ describe('AuthPanel email verification', () => {
     expect(loginUser).not.toHaveBeenCalled()
   })
 
+  it('displays backend registration validation errors to the user', async () => {
+    mocks.registerUser.mockRejectedValue(new Error('Password: String should have at least 8 characters'))
+    setup()
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'short' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create account' }))
+
+    expect((await screen.findByRole('alert')).textContent).toContain(
+      'Password: String should have at least 8 characters',
+    )
+  })
+
+  it('disables account creation while registration is pending', async () => {
+    let finishRegistration!: (response: { email: string; message: string }) => void
+    mocks.registerUser.mockImplementation(
+      () => new Promise((resolve) => {
+        finishRegistration = resolve
+      }),
+    )
+    setup()
+    fireEvent.change(screen.getByLabelText('Full name'), { target: { value: 'Test User' } })
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'person@example.com' } })
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } })
+    const submit = screen.getByRole('button', { name: 'Create account' })
+    fireEvent.click(submit)
+
+    expect(submit.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(submit)
+    expect(mocks.registerUser).toHaveBeenCalledOnce()
+
+    finishRegistration({ email: 'person@example.com', message: 'Verification code sent.' })
+    expect(await screen.findByText(/verification code sent to your email/i)).toBeTruthy()
+  })
+
   it('verifies a valid OTP and directs the user to login', async () => {
     mocks.registerUser.mockResolvedValue({ email: 'person@example.com', message: 'Sent' })
     mocks.verifyEmail.mockResolvedValue({ email: user.email, message: 'Email verified. You can now sign in.' })

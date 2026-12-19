@@ -10,8 +10,8 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.api.routes import auth as auth_routes
-from app.core.exceptions import ServiceUnavailableAppError
 from app.core.config import Settings
+from app.core.exceptions import ServiceUnavailableAppError
 from app.services.auth_tokens import generate_otp, otp_digest
 
 
@@ -73,6 +73,82 @@ def test_registration_verify_rotation_reuse_logout_and_role(client: TestClient, 
     assert client.post("/api/auth/logout", json={"refresh_token": latest["refresh_token"]}).status_code == 200
     assert client.get("/api/auth/me").status_code == 401
     assert client.post("/api/auth/register", json={**body, "email": "admin@example.com", "role": "admin"}).status_code == 422
+
+
+def test_registration_validation_persistence_and_login(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[str] = []
+
+    async def fake_send(settings: Settings, email: str, otp: str) -> None:
+        captured.append(otp)
+
+    monkeypatch.setattr(auth_routes, "send_verification_otp", fake_send)
+    body = {
+        "email": "registration@example.com",
+        "password": "ValidPassword123",
+        "full_name": "Registration User",
+    }
+
+    registered = client.post("/api/auth/register", json=body)
+    assert registered.status_code == 202
+    assert registered.json() == {"message": "Verification code sent.", "email": body["email"]}
+    assert "access_token" not in registered.json()
+
+    db_path = Path(client.app.state.settings.database_url.removeprefix("sqlite+aiosqlite:///"))
+    with sqlite3.connect(db_path) as db:
+        row = db.execute(
+            "SELECT hashed_password FROM users WHERE email=?",
+            (body["email"],),
+        ).fetchone()
+    assert row is not None
+    assert row[0] != body["password"]
+    assert row[0].startswith("$argon2")
+
+    duplicate = client.post(
+        "/api/auth/register",
+        json={**body, "email": body["email"].upper()},
+    )
+    assert duplicate.status_code == 422
+    assert duplicate.json()["error"]["message"] == "An account with this email already exists."
+
+    invalid_email = client.post(
+        "/api/auth/register",
+        json={**body, "email": "not-an-email"},
+    )
+    assert invalid_email.status_code == 422
+    email_error = invalid_email.json()["error"]["details"][0]
+    assert email_error["loc"] == ["body", "email"]
+
+    missing_fields = client.post("/api/auth/register", json={"email": "missing@example.com"})
+    assert missing_fields.status_code == 422
+    missing_locations = {tuple(issue["loc"]) for issue in missing_fields.json()["error"]["details"]}
+    assert ("body", "password") in missing_locations
+    assert ("body", "full_name") in missing_locations
+
+    weak_password = client.post(
+        "/api/auth/register",
+        json={**body, "email": "weak@example.com", "password": "short"},
+    )
+    assert weak_password.status_code == 422
+    assert weak_password.json()["error"]["details"][0]["loc"] == ["body", "password"]
+    assert "short" not in weak_password.text
+
+    assert len(captured) == 1
+    verified = client.post(
+        "/api/auth/verify-email",
+        json={"email": body["email"], "otp": captured[0]},
+    )
+    assert verified.status_code == 200
+    assert client.post(
+        "/api/auth/login",
+        json={"email": body["email"], "password": body["password"]},
+    ).status_code == 200
+    assert client.post(
+        "/api/auth/login",
+        json={"email": body["email"], "password": "IncorrectPassword123"},
+    ).status_code == 401
 
 
 def test_otp_expiry_attempts_and_resend_cooldown(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,8 +231,9 @@ def test_resend_hourly_limit_enforced(client: TestClient, monkeypatch: pytest.Mo
 
 @pytest.mark.asyncio
 async def test_brevo_failure_is_sanitized(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    from app.services.brevo_email import send_verification_otp
     import httpx
+
+    from app.services.brevo_email import send_verification_otp
 
     class FailedResponse:
         def raise_for_status(self) -> None:

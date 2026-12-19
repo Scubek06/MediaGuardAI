@@ -865,6 +865,10 @@ class GeminiVideoAdapter(BaseProviderAdapter):
 class YouTubeDataAdapter(BaseProviderAdapter):
     """YouTube Data API v3 adapter for video metadata and comments (FR-M4-01, FR-M4-09)."""
 
+    MAX_COMMENT_RESULTS = 500
+    MAX_COMMENT_PAGES = 5
+    MAX_COMMENT_FETCH_SECONDS = 45.0
+
     async def execute(
         self,
         config: ProviderConfig,
@@ -877,7 +881,9 @@ class YouTubeDataAdapter(BaseProviderAdapter):
 
         video_id = str(payload["video_id"])
         action = str(payload.get("action", "comments"))
-        max_results = int(payload.get("max_results", 100))
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            raise AdapterExecutionError("YouTube video ID must contain 11 valid characters.")
+        max_results = max(1, min(int(payload.get("max_results", 100)), self.MAX_COMMENT_RESULTS))
 
         client = self._http_client or httpx.AsyncClient(timeout=config.timeout_seconds)
         close_after = self._http_client is None
@@ -892,81 +898,128 @@ class YouTubeDataAdapter(BaseProviderAdapter):
                     },
                     timeout=config.timeout_seconds,
                 )
-                if resp.status_code >= 400:
-                    _raise_for_http_error(config.name, resp)
-                items = resp.json().get("items", [])
+                body = self._parse_response(resp, video_id)
+                items = body.get("items", [])
                 if not items:
                     raise AdapterExecutionError(
-                        f"YouTube video '{video_id}' is private, deleted, or unavailable.",
+                        "YouTube video was not found or is private.",
                         status_code=404,
                     )
                 return AdapterResponse(payload=items[0])
 
-            resp = await client.get(
-                "https://www.googleapis.com/youtube/v3/commentThreads",
-                params={
+            comments: list[dict[str, Any]] = []
+            page_token: str | None = None
+            deadline = time.monotonic() + self.MAX_COMMENT_FETCH_SECONDS
+            for _ in range(self.MAX_COMMENT_PAGES):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AdapterExecutionError(
+                        "YouTube comment retrieval exceeded its time budget.",
+                        retryable=False,
+                        status_code=504,
+                    )
+                params: dict[str, Any] = {
                     "part": "snippet",
                     "videoId": video_id,
-                    "maxResults": min(100, max_results),
+                    "maxResults": min(100, max_results - len(comments)),
                     "textFormat": "plainText",
                     "key": api_key,
-                },
-                timeout=config.timeout_seconds,
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(
+                    "https://www.googleapis.com/youtube/v3/commentThreads",
+                    params=params,
+                    timeout=min(config.timeout_seconds, remaining),
+                )
+                body = self._parse_response(resp, video_id)
+                items = body.get("items", [])
+                if not isinstance(items, list):
+                    raise AdapterExecutionError("YouTube returned an invalid comment response.")
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    top = item.get("snippet", {}).get("topLevelComment", {})
+                    snip = top.get("snippet", {})
+                    if not isinstance(snip, dict):
+                        continue
+                    comments.append(
+                        {
+                            "id": str(top.get("id", item.get("id", ""))),
+                            "text": str(snip.get("textDisplay", "")),
+                            "timestamp": snip.get("publishedAt"),
+                            "likes": int(snip.get("likeCount", 0)),
+                            "author": snip.get("authorDisplayName", "anonymous"),
+                        }
+                    )
+                    if len(comments) >= max_results:
+                        break
+                page_token = body.get("nextPageToken")
+                if len(comments) >= max_results or not page_token:
+                    break
+            return AdapterResponse(
+                payload={
+                    "comments": comments,
+                    "video_id": video_id,
+                    "retrieved_count": len(comments),
+                    "truncated": bool(page_token),
+                }
             )
-            if resp.status_code == 403:
-                reason = ""
-                try:
-                    errors = resp.json().get("error", {}).get("errors", [])
-                    reason = errors[0].get("reason", "") if errors else ""
-                except Exception:
-                    reason = ""
-                if reason == "commentsDisabled":
-                    raise AdapterExecutionError(
-                        f"Comments are disabled for YouTube video '{video_id}'.",
-                        status_code=403,
-                    )
-                if reason in ("quotaExceeded", "dailyLimitExceeded"):
-                    raise AdapterExecutionError(
-                        "YouTube Data API daily quota exhausted.",
-                        status_code=429,
-                        quota_exceeded=True,
-                    )
-                raise AdapterExecutionError(
-                    f"YouTube API authorization or availability error: {resp.text[:250]}",
-                    status_code=403,
-                )
-            if resp.status_code == 404:
-                raise AdapterExecutionError(
-                    f"YouTube video '{video_id}' was not found or is private.",
-                    status_code=404,
-                )
-            if resp.status_code >= 400:
-                _raise_for_http_error(config.name, resp)
-
-            items = resp.json().get("items", [])
-            comments: list[dict[str, Any]] = []
-            for item in items:
-                top = item.get("snippet", {}).get("topLevelComment", {})
-                snip = top.get("snippet", {})
-                comments.append(
-                    {
-                        "id": str(top.get("id", item.get("id", ""))),
-                        "text": str(snip.get("textDisplay", "")),
-                        "timestamp": snip.get("publishedAt"),
-                        "likes": int(snip.get("likeCount", 0)),
-                        "author": snip.get("authorDisplayName", "anonymous"),
-                    }
-                )
-            return AdapterResponse(payload={"comments": comments, "video_id": video_id})
         except httpx.TimeoutException as exc:
-            raise AdapterExecutionError(f"YouTube API timed out: {exc}", retryable=True) from exc
-        except httpx.HTTPError as exc:
             raise AdapterExecutionError(
-                f"YouTube API network error: {exc}", retryable=True
+                "YouTube Data API request timed out.", retryable=True, status_code=504
             ) from exc
+        except httpx.HTTPError as exc:
+            raise AdapterExecutionError("YouTube Data API network error.", retryable=True) from exc
         finally:
             if close_after:
                 await client.aclose()
+
+    @staticmethod
+    def _parse_response(response: httpx.Response, video_id: str) -> dict[str, Any]:
+        try:
+            body = response.json()
+        except ValueError as exc:
+            raise AdapterExecutionError(
+                "YouTube Data API returned malformed JSON.", retryable=True
+            ) from exc
+        if not isinstance(body, dict):
+            raise AdapterExecutionError("YouTube Data API returned an invalid response.")
+
+        error_body = body.get("error")
+        errors = error_body.get("errors", []) if isinstance(error_body, dict) else []
+        reason = errors[0].get("reason", "") if errors and isinstance(errors[0], dict) else ""
+        if response.status_code >= 400:
+            if reason == "commentsDisabled":
+                raise AdapterExecutionError(
+                    "Comments are disabled for this YouTube video.", status_code=403
+                )
+            if reason in {"quotaExceeded", "dailyLimitExceeded"}:
+                raise AdapterExecutionError(
+                    "YouTube Data API quota is exhausted.",
+                    status_code=429,
+                    quota_exceeded=True,
+                )
+            if reason in {"keyInvalid", "accessNotConfigured", "ipRefererBlocked"}:
+                raise AdapterExecutionError(
+                    "YouTube API key is invalid or the YouTube Data API is not enabled.",
+                    status_code=401,
+                )
+            if response.status_code == 404 or reason in {"videoNotFound", "notFound"}:
+                raise AdapterExecutionError(
+                    "YouTube video was not found or is private.", status_code=404
+                )
+            if response.status_code >= 500:
+                raise AdapterExecutionError(
+                    "YouTube Data API returned a server error.",
+                    retryable=True,
+                    status_code=response.status_code,
+                )
+            raise AdapterExecutionError(
+                "YouTube Data API rejected the request. Check the video visibility and API key.",
+                status_code=response.status_code,
+            )
+        return body
 
 
 def build_default_adapters(

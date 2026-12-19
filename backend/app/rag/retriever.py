@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from ai_engine.embeddings.bge_m3 import PINNED_EMBEDDING_MODEL, cosine_similarity
-from sqlalchemy import exists, or_, select
+from sqlalchemy import Float, exists, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.gateway.router import LLMGateway
@@ -52,10 +53,7 @@ class HybridRetriever:
         confidential: bool = False,
         allow_confidential: bool = False,
     ) -> tuple[list[RetrievedChunk], dict[str, Any]]:
-        """Embed query using pinned BGE-M3 and perform filtered vector retrieval."""
-        emb_res = await self.gateway.embed(texts=[query], confidential=confidential)
-        query_vec: list[float] = list(emb_res.data["vectors"][0])
-
+        """Return filtered vector matches, skipping embeddings for an empty project index."""
         stmt = select(KBChunk).where(
             KBChunk.project_id == project_id,
             KBChunk.embedding_model == PINNED_EMBEDDING_MODEL,
@@ -83,12 +81,28 @@ class HybridRetriever:
         if date_to:
             stmt = stmt.where(KBChunk.created_at <= date_to)
 
+        candidate_id = (
+            await session.execute(stmt.with_only_columns(KBChunk.id).limit(1))
+        ).scalar_one_or_none()
+        if candidate_id is None:
+            return [], {
+                "embedding_model": PINNED_EMBEDDING_MODEL,
+                "embedding_host": "not_required",
+                "degraded": False,
+            }
+
+        emb_res = await self.gateway.embed(texts=[query], confidential=confidential)
+        raw_vectors = emb_res.data.get("vectors")
+        if not isinstance(raw_vectors, list) or not raw_vectors or not isinstance(raw_vectors[0], list):
+            raise ValueError("Embedding provider returned no query vector.")
+        query_vec = [float(value) for value in raw_vectors[0]]
+
         bind = session.get_bind()
         is_pg = bind is not None and bind.dialect.name == "postgresql"
 
         scored: list[RetrievedChunk] = []
         if is_pg:
-            dist_expr = KBChunk.embedding.cosine_distance(query_vec)
+            dist_expr = type_coerce(KBChunk.embedding, Vector(1024)).cosine_distance(query_vec)
             pg_stmt = stmt.add_columns(dist_expr.label("distance")).order_by(dist_expr).limit(top_k)
             rows = (await session.execute(pg_stmt)).all()
             for chunk, distance in rows:
